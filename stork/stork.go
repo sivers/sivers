@@ -96,6 +96,10 @@ func main() {
 		xx.WebDB(w, r, "stork.giftall", r.PathValue("id"))
 	})
 
+	mux.HandleFunc("POST /invoice/{id}/paid", func(w http.ResponseWriter, r *http.Request) {
+		xx.WebDB(w, r, "stork.invoice_id_paid", r.PathValue("id"), "internal-paid")
+	})
+
 	mux.HandleFunc("GET /preship", func(w http.ResponseWriter, r *http.Request) {
 		xx.WebDB(w, r, "stork.preship_see")
 	})
