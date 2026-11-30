@@ -12,8 +12,8 @@ import (
 // write sive.rs static site
 func siversite() error {
 	const out = "/var/www/html/sive.rs/"
-	const files = "/home/derek/code/b/public/sive.rs/"
-	cmd := exec.Command("rsync", "-a", files, out)
+	const files = "/var/www/code/b/public/sive.rs/"
+	cmd := exec.Command("rsync", "-rlt", files, out)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("rsync: %w", err)

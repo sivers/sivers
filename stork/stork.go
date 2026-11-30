@@ -4,21 +4,12 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"os"
 
 	"sive.rs/sivers/internal/xx"
 )
 
 // why no cookies in each route? see below.
 func main() {
-	f, err := os.OpenFile("/tmp/stork.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		log.Printf("warning: couldn't open log file: %v", err)
-	} else {
-		log.SetOutput(f)
-		defer f.Close()
-	}
-
 	if err := xx.InitDB(true); err != nil {
 		log.Fatalf("InitDB %v", err)
 	}

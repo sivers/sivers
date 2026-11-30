@@ -1,5 +1,7 @@
 # teleme
 
+Run as doas -u _ding
+
 Authorize a saved Telegram session, or post a message using TDLib.
 
 Credentials come first from `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`.

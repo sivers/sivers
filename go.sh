@@ -3,14 +3,15 @@
 
 set -A list ding me mynow nnn stork
 
-for item in ${list[@]}; do
-	cd $item
+for i in ${list[@]}; do
+	cd $i
 	go build
-	doas mv -f $item /usr/local/bin/
+	doas mv -f $i /usr/local/bin/
 	cd ..
-	doas cp rc.d/$item /etc/rc.d/
-	doas chmod 0555 /etc/rc.d/$item
-	doas rcctl enable $item
-	doas rcctl restart $item
+	doas chown root:bin /usr/local/bin/$i
+	doas chmod 0755 /usr/local/bin/$i
+	doas install -o root -g wheel -m 0555 rc.d/$i /etc/rc.d/$i
+	doas rcctl enable $i
+	doas rcctl restart $i
 done
 

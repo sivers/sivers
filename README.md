@@ -108,6 +108,11 @@ Directories keep the functions and tests related to different web apps:
 st0re/ and peep/ are unfinished so ignore them for now.
 
 
+OpenBSD server setup
+============
+Run scripts/setup-\*.sh
+
+
 questions? comments?
 ============
 I love talking about programming. Email me any time. I reply to every one.  

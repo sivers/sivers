@@ -1,6 +1,7 @@
 #!/bin/ksh
 daemon="/usr/local/bin/nnn"
-daemon_flags=""
+daemon_user="_nnn"
+daemon_logger="daemon.info"
 rc_bg=YES
 . /etc/rc.d/rc.subr
 rc_cmd "$1"
