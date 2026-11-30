@@ -22,5 +22,5 @@ EOF
     cat /etc/syslog.conf.bak
 } > /etc/syslog.conf
 
-rcctl reload syslogd
+rcctl restart syslogd
 
