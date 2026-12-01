@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -979,6 +980,170 @@ func TestCopyDir(t *testing.T) {
 	got, err = os.ReadFile(filepath.Join(dst, "robots.txt"))
 	if err != nil || string(got) != "User-agent: *\nDisallow:\n" {
 		t.Fatalf("updated file = %q, err = %v", got, err)
+	}
+}
+
+func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
+	mux := router()
+
+	t.Run("inbox rejects oversized body with 413", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), maxInboxBodyBytes+1)
+		req := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(oversized))
+		req.Header.Set("Content-Type", "application/activity+json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413; body=%q", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("outbound client and go-ap/auth key loader cap oversized remote responses", func(t *testing.T) {
+		hugeSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/activity+json")
+			chunk := bytes.Repeat([]byte("x"), 64<<10)
+			for range 32 { // 2 MiB > maxRemoteBodyBytes (1 MiB)
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		}))
+		defer hugeSrv.Close()
+
+		origInbound := inboundClient
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"huge.example.com": hugeSrv,
+		})}
+		t.Cleanup(func() { inboundClient = origInbound })
+
+		// Direct apClient.Do (used by go-ap/auth key-loader.go) must fail with errResponseBodyTooLarge.
+		req, err := http.NewRequest("GET", "https://huge.example.com/key", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := inboundClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do failed: %v", err)
+		}
+		_, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !errors.Is(readErr, errResponseBodyTooLarge) {
+			t.Fatalf("apClient.Do ReadAll err = %v, want errResponseBodyTooLarge", readErr)
+		}
+
+		// CtxLoadIRI and fetchActor must also reject oversized responses.
+		if _, err := inboundClient.CtxLoadIRI(context.Background(), "https://huge.example.com/actor"); err == nil {
+			t.Fatal("CtxLoadIRI succeeded on oversized response, want error")
+		}
+		if _, _, err := fetchActor("https://huge.example.com/actor"); err == nil {
+			t.Fatal("fetchActor succeeded on oversized response, want error")
+		}
+
+		// End-to-end inbox verification triggering go-ap/auth key fetch must fail cleanly with 401.
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","actor":"https://huge.example.com/u","object":"https://sive.rs/d"}`)
+		inReq := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+		inReq.Header.Set("Content-Type", "application/activity+json")
+		sum := sha256.Sum256(body)
+		inReq.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(sum[:]))
+		inReq.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		inReq.Host = "sive.rs"
+		inReq.Header.Set("Host", "sive.rs")
+		signer := httpsig.NewSigner("https://huge.example.com/u#main-key", key, httpsig.RSASHA256, []string{"(request-target)", "host", "date", "digest"})
+		if err := signer.Sign(inReq); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, inReq)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("inbox with oversized remote key status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("outbox paginates tweets with max_id", func(t *testing.T) {
+		for id := 100; id < 100+outboxPageSize+3; id++ {
+			if _, err := xx.DB.Exec(
+				"insert into tweets (id, time, message) values ($1, now(), $2)",
+				id, fmt.Sprintf("paged tweet %d", id),
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() {
+			_, _ = xx.DB.Exec("delete from tweets where id >= 100")
+		})
+
+		req := httptest.NewRequest("GET", "/d/outbox?page=true", nil)
+		req.Header.Set("Accept", "application/activity+json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page 1 status = %d, want 200", rec.Code)
+		}
+		var page1 struct {
+			ID           string            `json:"id"`
+			Next         string            `json:"next"`
+			OrderedItems []json.RawMessage `json:"orderedItems"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page1); err != nil {
+			t.Fatal(err)
+		}
+		if len(page1.OrderedItems) != outboxPageSize {
+			t.Fatalf("page 1 items = %d, want %d", len(page1.OrderedItems), outboxPageSize)
+		}
+		wantNext := fmt.Sprintf("%s?page=true&max_id=%d", ActorOutbox, 103)
+		if page1.Next != wantNext {
+			t.Fatalf("page 1 next = %q, want %q", page1.Next, wantNext)
+		}
+
+		// Second page should return remaining 5 tweets (102, 101, 100, 2, 1) and no next link.
+		req2 := httptest.NewRequest("GET", "/d/outbox?page=true&max_id=103", nil)
+		req2.Header.Set("Accept", "application/activity+json")
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("page 2 status = %d, want 200", rec2.Code)
+		}
+		var page2 struct {
+			ID           string            `json:"id"`
+			Next         string            `json:"next"`
+			OrderedItems []json.RawMessage `json:"orderedItems"`
+		}
+		if err := json.Unmarshal(rec2.Body.Bytes(), &page2); err != nil {
+			t.Fatal(err)
+		}
+		if len(page2.OrderedItems) != 5 {
+			t.Fatalf("page 2 items = %d, want 5", len(page2.OrderedItems))
+		}
+		if page2.Next != "" {
+			t.Fatalf("page 2 next = %q, want empty", page2.Next)
+		}
+
+		// Invalid max_id returns 400.
+		for _, bad := range []string{"abc", "0", "-5"} {
+			badReq := httptest.NewRequest("GET", "/d/outbox?page=true&max_id="+bad, nil)
+			badReq.Header.Set("Accept", "application/activity+json")
+			badRec := httptest.NewRecorder()
+			mux.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusBadRequest {
+				t.Fatalf("max_id=%q status = %d, want 400", bad, badRec.Code)
+			}
+		}
+	})
+}
+
+func TestHTTPServerConfig(t *testing.T) {
+	srv := newHTTPServer(router())
+	if srv.Addr != "127.0.0.1:2407" {
+		t.Fatalf("Addr = %q, want 127.0.0.1:2407", srv.Addr)
+	}
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("expected all server timeouts > 0, got %+v", srv)
+	}
+	if srv.MaxHeaderBytes <= 0 || srv.MaxHeaderBytes > 1<<20 {
+		t.Fatalf("MaxHeaderBytes = %d, want bounded positive value", srv.MaxHeaderBytes)
 	}
 }
 

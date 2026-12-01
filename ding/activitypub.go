@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -44,6 +45,7 @@ const (
 	maxSignatureSkew       = 5 * time.Minute
 	maxInboxBodyBytes      = 1 << 20 // 1 MiB
 	maxRemoteBodyBytes     = 1 << 20 // 1 MiB
+	outboxPageSize         = 20
 	maxFollowers           = 10000
 	maxDeliveryConcurrency = 8
 	maxAcceptConcurrency   = 8
@@ -246,30 +248,58 @@ func apOutbox(w http.ResponseWriter, r *http.Request) {
 		w.Write(data)
 		return
 	}
-	rows, err := xx.DB.Query("select id, time, message from tweets order by time desc")
+	var (
+		rows     *sql.Rows
+		err      error
+		pageID   = ActorOutbox + "?page=true"
+		maxIDStr = r.URL.Query().Get("max_id")
+	)
+	if maxIDStr != "" {
+		maxID, err := strconv.Atoi(maxIDStr)
+		if err != nil || maxID <= 0 {
+			http.Error(w, "invalid max_id", http.StatusBadRequest)
+			return
+		}
+		pageID = fmt.Sprintf("%s?page=true&max_id=%d", ActorOutbox, maxID)
+		rows, err = xx.DB.Query("select id, time, message from tweets where id < $1 order by id desc limit $2", maxID, outboxPageSize+1)
+	} else {
+		rows, err = xx.DB.Query("select id, time, message from tweets order by id desc limit $1", outboxPageSize+1)
+	}
 	if err != nil {
 		xx.Oops(w, fmt.Errorf("outbox query: %w", err))
 		return
 	}
 	defer rows.Close()
-	var items vocab.ItemCollection
+	var tweets []Tweet
 	for rows.Next() {
 		var tw Tweet
 		if err := rows.Scan(&tw.ID, &tw.Time, &tw.Message); err != nil {
 			xx.Oops(w, fmt.Errorf("outbox row: %w", err))
 			return
 		}
-		items = append(items, wrapCreate(tw))
+		tweets = append(tweets, tw)
 	}
 	if err := rows.Err(); err != nil {
 		xx.Oops(w, fmt.Errorf("outbox rows: %w", err))
 		return
 	}
+	hasMore := len(tweets) > outboxPageSize
+	if hasMore {
+		tweets = tweets[:outboxPageSize]
+	}
+	items := make(vocab.ItemCollection, 0, len(tweets))
+	for _, tw := range tweets {
+		items = append(items, wrapCreate(tw))
+	}
 	page := vocab.OrderedCollectionPage{
 		Type:         vocab.OrderedCollectionPageType,
-		ID:           vocab.IRI(ActorOutbox + "?page=true"),
+		ID:           vocab.IRI(pageID),
 		PartOf:       vocab.IRI(ActorOutbox),
 		OrderedItems: items,
+	}
+	if hasMore && len(tweets) > 0 {
+		lastID := tweets[len(tweets)-1].ID
+		page.Next = vocab.IRI(fmt.Sprintf("%s?page=true&max_id=%d", ActorOutbox, lastID))
 	}
 	data, _ := marshalAS(page)
 	w.Write(data)
@@ -340,14 +370,16 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxInboxBodyBytes+1))
+	origBody := http.MaxBytesReader(w, r.Body, maxInboxBodyBytes)
+	defer origBody.Close()
+	body, err := io.ReadAll(origBody)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "inbox payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "inbox bad request", 400)
-		return
-	}
-	defer r.Body.Close()
-	if len(body) > maxInboxBodyBytes {
-		http.Error(w, "inbox payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -686,7 +718,11 @@ func marshalASSec(v any) ([]byte, error) {
 }
 
 func (c *apClient) Do(req *http.Request) (*http.Response, error) {
-	return c.hc.Do(req)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	return limitResponseBody(resp, maxRemoteBodyBytes), nil
 }
 
 func (c *apClient) LoadIRI(iri vocab.IRI) (vocab.Item, error) {
@@ -1167,6 +1203,47 @@ type netIPResolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
+var errResponseBodyTooLarge = errors.New("remote response body too large")
+
+type limitedReadCloser struct {
+	rc        io.ReadCloser
+	remaining int64
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var probe [1]byte
+		n, err := l.rc.Read(probe[:])
+		if n > 0 {
+			return 0, errResponseBodyTooLarge
+		}
+		if err == nil {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.rc.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+func (l *limitedReadCloser) Close() error {
+	return l.rc.Close()
+}
+
+func limitResponseBody(resp *http.Response, limit int64) *http.Response {
+	if resp == nil || resp.Body == nil {
+		return resp
+	}
+	if _, ok := resp.Body.(*limitedReadCloser); !ok {
+		resp.Body = &limitedReadCloser{rc: resp.Body, remaining: limit}
+	}
+	return resp
+}
+
 type safeRoundTripper struct {
 	base http.RoundTripper
 }
@@ -1178,7 +1255,11 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if _, err := validateRemoteURL(req.URL.String()); err != nil {
 		return nil, err
 	}
-	return rt.base.RoundTrip(req)
+	resp, err := rt.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	return limitResponseBody(resp, maxRemoteBodyBytes), nil
 }
 
 func disallowRedirects(_ *http.Request, _ []*http.Request) error {

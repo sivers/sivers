@@ -64,9 +64,9 @@ func main() {
 	}()
 
 	mux := router()
-	srv := &http.Server{Addr: ":2407", Handler: mux}
+	srv := newHTTPServer(mux)
 	go func() {
-		log.Println("ding server starting on :2407")
+		log.Printf("ding server starting on %s", srv.Addr)
 		err := srv.ListenAndServe()
 		log.Printf("srv.ListenAndServe returned: %v", err)
 		if err != nil && err != http.ErrServerClosed {
@@ -80,9 +80,11 @@ func main() {
 
 	log.Println("ding shutdown")
 	close(stop)
-	if err := srv.Shutdown(context.Background()); err != nil {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown: %v", err)
 	}
+	shutdownCancel()
 	<-listenerDone
 
 	closing, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -93,4 +95,16 @@ func main() {
 
 	xx.DB.Close()
 	log.Println("ding exit")
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              "127.0.0.1:2407",
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
