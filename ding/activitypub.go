@@ -15,12 +15,15 @@ import (
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dunglas/httpsfv"
@@ -31,14 +34,22 @@ import (
 )
 
 const (
-	ActorID          = "https://sive.rs/d"
-	ActorInbox       = "https://sive.rs/d/inbox"
-	ActorOutbox      = "https://sive.rs/d/outbox"
-	ActorFollowers   = "https://sive.rs/d/followers"
-	KeyID            = "https://sive.rs/d#main-key"
-	PostBase         = "https://sive.rs/d/posts/" // + Tweet.ID
-	inboxHost        = "sive.rs"
-	maxSignatureSkew = 5 * time.Minute
+	ActorID                = "https://sive.rs/d"
+	ActorInbox             = "https://sive.rs/d/inbox"
+	ActorOutbox            = "https://sive.rs/d/outbox"
+	ActorFollowers         = "https://sive.rs/d/followers"
+	KeyID                  = "https://sive.rs/d#main-key"
+	PostBase               = "https://sive.rs/d/posts/" // + Tweet.ID
+	inboxHost              = "sive.rs"
+	maxSignatureSkew       = 5 * time.Minute
+	maxInboxBodyBytes      = 1 << 20 // 1 MiB
+	maxRemoteBodyBytes     = 1 << 20 // 1 MiB
+	maxFollowers           = 10000
+	maxDeliveryConcurrency = 8
+	maxAcceptConcurrency   = 8
+	followWindow           = time.Minute
+	followPerOriginLimit   = 10
+	followGlobalLimit      = 60
 )
 
 type apClient struct {
@@ -60,6 +71,8 @@ var (
 	outboundHTTP    *http.Client
 	inboundClient   *apClient
 	inboundVerifier actorVerifier
+	followLimiter   = newFollowRateLimiter(followWindow, followPerOriginLimit, followGlobalLimit)
+	acceptSem       = make(chan struct{}, maxAcceptConcurrency)
 	asContext       = []string{"https://www.w3.org/ns/activitystreams"}
 	asSecContext    = []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"}
 )
@@ -88,12 +101,18 @@ func InitActivityPub() error {
 		apubPrivateKey = key
 	}
 
+	safeTransport := newSafeTransport(net.DefaultResolver)
 	outboundHTTP = &http.Client{
-		Transport: http.DefaultTransport,
-		Timeout:   15 * time.Second,
+		Transport:     safeTransport,
+		Timeout:       15 * time.Second,
+		CheckRedirect: disallowRedirects,
 	}
 
-	inboundClient = &apClient{hc: &http.Client{Timeout: 10 * time.Second}}
+	inboundClient = &apClient{hc: &http.Client{
+		Transport:     safeTransport,
+		Timeout:       10 * time.Second,
+		CheckRedirect: disallowRedirects,
+	}}
 	// Create a fresh verifier per request because go-ap/auth's RFC 9421 verifier
 	// stores the resolved actor on a mutable field of its key loader.
 	inboundVerifier = actorVerifierFunc(func(r *http.Request) (vocab.Actor, error) {
@@ -113,7 +132,7 @@ func post2Fedi(tw Tweet) {
 		log.Printf("Fedi marshal error: %v", err)
 		return
 	}
-	rows, err := xx.DB.Query("select inbox from followers order by id")
+	rows, err := xx.DB.Query("select distinct inbox from followers where inbox is not null and inbox <> '' order by inbox")
 	if err != nil {
 		log.Printf("Fedi error getting followers: %v", err)
 		return
@@ -134,12 +153,47 @@ func post2Fedi(tw Tweet) {
 	}
 	rows.Close()
 
+	deliverToInboxes(inboxes, body)
+}
+
+func deliverToInboxes(inboxes []string, body []byte) {
+	if len(inboxes) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(inboxes))
+	sem := make(chan struct{}, maxDeliveryConcurrency)
+	var wg sync.WaitGroup
 	for _, inbox := range inboxes {
-		if err := signedPost(inbox, body); err != nil {
-			log.Printf("Fedi FAILED to %s: %v", inbox, err)
-		} else {
-			log.Printf("Fedi DONE to %s", inbox)
+		if _, dup := seen[inbox]; dup {
+			continue
 		}
+		seen[inbox] = struct{}{}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := signedPost(target, body); err != nil {
+				log.Printf("Fedi FAILED to %s: %v", target, err)
+			} else {
+				log.Printf("Fedi DONE to %s", target)
+			}
+		}(inbox)
+	}
+	wg.Wait()
+}
+
+func deliverAsync(inboxURL string, body []byte) {
+	select {
+	case acceptSem <- struct{}{}:
+		go func() {
+			defer func() { <-acceptSem }()
+			if err := signedPost(inboxURL, body); err != nil {
+				log.Printf("SENT follow:accept to %s: %v", inboxURL, err)
+			}
+		}()
+	default:
+		log.Printf("follow:accept queue full, dropping delivery to %s", inboxURL)
 	}
 }
 
@@ -286,12 +340,16 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInboxBodyBytes+1))
 	if err != nil {
 		http.Error(w, "inbox bad request", 400)
 		return
 	}
 	defer r.Body.Close()
+	if len(body) > maxInboxBodyBytes {
+		http.Error(w, "inbox payload too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	// Ignore spoofable proxy headers and pin verification to our canonical inbox host/scheme.
 	// go-ap/auth otherwise overrides r.Host from X-Forwarded-Host and scheme from X-Forwarded-Proto.
@@ -311,6 +369,12 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "inbox signature verification failed", 401)
 		return
 	}
+	for _, keyID := range keyIDs {
+		if _, err := validateRemoteURL(keyID); err != nil {
+			http.Error(w, "inbox signature key invalid", 401)
+			return
+		}
+	}
 
 	// Replace body so the RFC 9421 verifier can read it for Content-Digest verification.
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -323,6 +387,10 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actorURL := remoteActor.ID.String()
+	if _, err := validateRemoteURL(actorURL); err != nil {
+		http.Error(w, "inbox actor url invalid", 401)
+		return
+	}
 
 	for _, keyID := range keyIDs {
 		if !sameOrigin(keyID, actorURL) {
@@ -353,6 +421,15 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case act.Match(vocab.FollowType):
+		if !itemRefEquals(act.Object, ActorID) {
+			http.Error(w, "follow target mismatch", http.StatusBadRequest)
+			return
+		}
+		if !followLimiter.allow(urlOrigin(actorURL)) {
+			http.Error(w, "too many follow requests", http.StatusTooManyRequests)
+			return
+		}
+
 		remoteInbox := itemToString(remoteActor.Inbox)
 		var profile []byte
 
@@ -363,12 +440,38 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "cannot fetch actor", http.StatusBadGateway)
 				return
 			}
+			if a.ID.String() != actorURL {
+				http.Error(w, "actor id mismatch", http.StatusBadGateway)
+				return
+			}
 			remoteInbox = itemToString(a.Inbox)
 			profile = p
 		} else {
-			_, p, err := fetchActor(actorURL)
-			if err == nil {
+			a, p, err := fetchActor(actorURL)
+			if err == nil && a.ID.String() == actorURL {
 				profile = p
+			}
+		}
+
+		if _, err := validateRemoteURL(remoteInbox); err != nil || !sameOrigin(remoteInbox, actorURL) {
+			http.Error(w, "invalid remote inbox", http.StatusBadRequest)
+			return
+		}
+
+		var exists bool
+		if err := xx.DB.QueryRow("select exists(select 1 from followers where actor = $1)", actorURL).Scan(&exists); err != nil {
+			xx.Oops(w, fmt.Errorf("check follower %s: %w", actorURL, err))
+			return
+		}
+		if !exists {
+			var count int
+			if err := xx.DB.QueryRow("select count(*) from followers").Scan(&count); err != nil {
+				xx.Oops(w, fmt.Errorf("count followers: %w", err))
+				return
+			}
+			if count >= maxFollowers {
+				http.Error(w, "follower limit reached", http.StatusServiceUnavailable)
+				return
 			}
 		}
 
@@ -395,19 +498,37 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		acceptJSON, err := marshalASSec(accept)
 		if err != nil {
 			log.Printf("follow:accept marshal error: %v", err)
-		} else if err := signedPost(remoteInbox, acceptJSON); err != nil {
-			log.Printf("SENT follow:accept to %s: %v", remoteInbox, err)
+		} else {
+			deliverAsync(remoteInbox, acceptJSON)
 		}
 		w.WriteHeader(http.StatusAccepted)
 
 	case act.Match(vocab.UndoType):
 		var wasFollow bool
+		var badTarget bool
+		var actorMismatch bool
 		_ = vocab.OnActivity(act.Object, func(a *vocab.Activity) error {
 			if a.Match(vocab.FollowType) {
+				if !vocab.IsNil(a.Actor) && !itemRefEquals(a.Actor, actorURL) {
+					actorMismatch = true
+					return nil
+				}
+				if !itemRefEquals(a.Object, ActorID) {
+					badTarget = true
+					return nil
+				}
 				wasFollow = true
 			}
 			return nil
 		})
+		if actorMismatch {
+			http.Error(w, "undo follow actor mismatch", http.StatusForbidden)
+			return
+		}
+		if badTarget {
+			http.Error(w, "undo follow target mismatch", http.StatusBadRequest)
+			return
+		}
 		if wasFollow {
 			if _, err := xx.DB.Exec("delete from followers where actor = $1", actorURL); err != nil {
 				xx.Oops(w, fmt.Errorf("delete follower %s: %w", actorURL, err))
@@ -425,8 +546,20 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		if !vocab.IsNil(note.AttributedTo) && !itemRefEquals(note.AttributedTo, actorURL) {
+			http.Error(w, "note attribution mismatch", http.StatusForbidden)
+			return
+		}
 		if note.Match(vocab.NoteType) && mentionsMe(note) {
+			if !itemRefEquals(note.AttributedTo, actorURL) {
+				http.Error(w, "note attribution mismatch", http.StatusForbidden)
+				return
+			}
 			noteID := itemToString(note)
+			if noteID != "" && !sameOrigin(noteID, actorURL) {
+				http.Error(w, "note id origin mismatch", http.StatusForbidden)
+				return
+			}
 			content := vocab.ContentOf(*note)
 			var refsID *int
 			if inReplyTo := itemToString(note.InReplyTo); inReplyTo != "" {
@@ -495,6 +628,9 @@ func wrapCreate(tw Tweet) vocab.Activity {
 }
 
 func signedPost(inboxURL string, body []byte) error {
+	if _, err := validateRemoteURL(inboxURL); err != nil {
+		return fmt.Errorf("invalid inbox url %q: %w", inboxURL, err)
+	}
 	req, err := http.NewRequest("POST", inboxURL, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -557,8 +693,11 @@ func (c *apClient) LoadIRI(iri vocab.IRI) (vocab.Item, error) {
 	return c.CtxLoadIRI(context.Background(), iri)
 }
 
-func (c *apClient) CtxGet(ctx context.Context, url string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+func (c *apClient) CtxGet(ctx context.Context, rawURL string) (*http.Response, error) {
+	if _, err := validateRemoteURL(rawURL); err != nil {
+		return nil, fmt.Errorf("invalid url %q: %w", rawURL, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -580,12 +719,15 @@ func (c *apClient) CtxLoadIRI(ctx context.Context, iri vocab.IRI) (vocab.Item, e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		return nil, fmt.Errorf("load %s: status %d: %s", iri, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBodyBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(b) > maxRemoteBodyBytes {
+		return nil, fmt.Errorf("load %s: response too large", iri)
 	}
 	it, err := vocab.UnmarshalJSON(b)
 	if err != nil {
@@ -642,9 +784,12 @@ func fetchActor(actorURL string) (*vocab.Actor, []byte, error) {
 		return nil, nil, fmt.Errorf("fetch %s: status %d", actorURL, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBodyBytes+1))
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(body) > maxRemoteBodyBytes {
+		return nil, nil, fmt.Errorf("fetch %s: response too large", actorURL)
 	}
 
 	it, err := vocab.UnmarshalJSON(body)
@@ -912,31 +1057,247 @@ func verifyDraftDigest(h http.Header, body []byte) error {
 	return nil
 }
 
-func sameOrigin(a, b string) bool {
-	ua, err := url.Parse(a)
-	if err != nil || ua.Scheme == "" || ua.Host == "" {
-		return false
-	}
-	ub, err := url.Parse(b)
-	if err != nil || ub.Scheme == "" || ub.Host == "" {
-		return false
-	}
-	if !strings.EqualFold(ua.Scheme, ub.Scheme) || !strings.EqualFold(ua.Hostname(), ub.Hostname()) {
-		return false
-	}
-	port := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "https":
-			return "443"
-		case "http":
-			return "80"
-		}
+func urlOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
-	return port(ua) == port(ub)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func sameOrigin(a, b string) bool {
+	oa := urlOrigin(a)
+	ob := urlOrigin(b)
+	return oa != "" && oa == ob
+}
+
+var blockedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 shared address space (CGNAT)
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
+	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 deprecated site-local
+}
+
+func isPublicIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	for _, pfx := range blockedIPPrefixes {
+		if pfx.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBlockedHostname(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	return h == "" || h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal")
+}
+
+func validateRemoteURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("scheme %q is not https", u.Scheme)
+	}
+	if u.Opaque != "" {
+		return nil, fmt.Errorf("opaque url not allowed")
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("userinfo not allowed in url")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("missing host")
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("invalid port %q", p)
+		}
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !isPublicIP(ip) {
+			return nil, fmt.Errorf("non-public IP %s not allowed", ip)
+		}
+		return u, nil
+	}
+	if isBlockedHostname(host) {
+		return nil, fmt.Errorf("host %q not allowed", host)
+	}
+	return u, nil
+}
+
+type netIPResolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+type safeRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil {
+		return nil, fmt.Errorf("missing request url")
+	}
+	if _, err := validateRemoteURL(req.URL.String()); err != nil {
+		return nil, err
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func disallowRedirects(_ *http.Request, _ []*http.Request) error {
+	return fmt.Errorf("redirects are not allowed")
+}
+
+func safeDialContext(dialer *net.Dialer, resolver netIPResolver) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !isPublicIP(ip) {
+				return nil, fmt.Errorf("blocked connection to non-public IP %s", ip)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		if isBlockedHostname(host) {
+			return nil, fmt.Errorf("blocked connection to host %q", host)
+		}
+		ips, err := resolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for host %q", host)
+		}
+		for _, ip := range ips {
+			if !isPublicIP(ip) {
+				return nil, fmt.Errorf("blocked connection to host %q resolving to non-public IP %s", host, ip)
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
+func newSafeTransport(resolver netIPResolver) http.RoundTripper {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	base.DialContext = safeDialContext(dialer, resolver)
+	return &safeRoundTripper{base: base}
+}
+
+type followRateLimiter struct {
+	mu          sync.Mutex
+	window      time.Duration
+	perOrigin   int
+	globalLimit int
+	origins     map[string][]time.Time
+	global      []time.Time
+}
+
+func newFollowRateLimiter(window time.Duration, perOrigin, globalLimit int) *followRateLimiter {
+	return &followRateLimiter{
+		window:      window,
+		perOrigin:   perOrigin,
+		globalLimit: globalLimit,
+		origins:     make(map[string][]time.Time),
+	}
+}
+
+func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
+	i := 0
+	for i < len(ts) && !ts[i].After(cutoff) {
+		i++
+	}
+	if i == 0 {
+		return ts
+	}
+	return append(ts[:0], ts[i:]...)
+}
+
+func (rl *followRateLimiter) allow(origin string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := time.Now()
+	cutoff := now.Add(-rl.window)
+
+	rl.global = pruneTimes(rl.global, cutoff)
+	if len(rl.global) >= rl.globalLimit {
+		return false
+	}
+
+	if len(rl.origins) > rl.globalLimit*2 {
+		for k, ts := range rl.origins {
+			ts = pruneTimes(ts, cutoff)
+			if len(ts) == 0 {
+				delete(rl.origins, k)
+			} else {
+				rl.origins[k] = ts
+			}
+		}
+	}
+
+	ts := pruneTimes(rl.origins[origin], cutoff)
+	if len(ts) >= rl.perOrigin {
+		rl.origins[origin] = ts
+		return false
+	}
+	rl.origins[origin] = append(ts, now)
+	rl.global = append(rl.global, now)
+	return true
 }
 
 // matchPostID extracts a tweet ID from an exact https://sive.rs/d/posts/{id} URL.

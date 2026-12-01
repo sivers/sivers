@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -13,11 +15,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,6 +97,37 @@ func TestActivityPub(t *testing.T) {
 	}
 }
 
+// newTestHTTPSClient routes specific hostnames to local httptest TLS servers while
+// keeping real HTTPS scheme validation and disallowRedirects enabled.
+func newTestHTTPSClient(routes map[string]*httptest.Server) *http.Client {
+	pool := x509.NewCertPool()
+	addrs := make(map[string]string, len(routes))
+	for host, srv := range routes {
+		pool.AddCert(srv.Certificate())
+		addrs[host] = srv.Listener.Addr().String()
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			target, ok := addrs[host]
+			if !ok {
+				return nil, fmt.Errorf("unexpected test dial to %s", addr)
+			}
+			return dialer.DialContext(ctx, network, target)
+		},
+	}
+	return &http.Client{
+		Transport:     &safeRoundTripper{base: tr},
+		Timeout:       5 * time.Second,
+		CheckRedirect: disallowRedirects,
+	}
+}
+
 func TestActivityPubInboxAuth(t *testing.T) {
 	victimKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -110,8 +146,8 @@ func TestActivityPubInboxAuth(t *testing.T) {
 		return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 	}
 
-	var victimActorURL string
-	victimSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	victimActorURL := "https://victim.example.com/actor"
+	victimSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/activity+json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"@context": []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"},
@@ -126,11 +162,10 @@ func TestActivityPubInboxAuth(t *testing.T) {
 		})
 	}))
 	defer victimSrv.Close()
-	victimActorURL = victimSrv.URL + "/actor"
 
 	// Attacker serves a PublicKey whose owner claims to be the victim, with attacker's key.
-	var attackerKeyURL string
-	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	attackerKeyURL := "https://attacker.example.com/key"
+	attackerSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/activity+json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"@context":     "https://w3id.org/security/v1",
@@ -140,7 +175,13 @@ func TestActivityPubInboxAuth(t *testing.T) {
 		})
 	}))
 	defer attackerSrv.Close()
-	attackerKeyURL = attackerSrv.URL + "/key"
+
+	origInbound := inboundClient
+	inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+		"victim.example.com":   victimSrv,
+		"attacker.example.com": attackerSrv,
+	})}
+	t.Cleanup(func() { inboundClient = origInbound })
 
 	if _, err := xx.DB.Exec(
 		"insert into followers (id, person_id, actor, inbox, profile, pubkey) values (3, 1, $1, $2, '{}', 'x')",
@@ -433,6 +474,429 @@ func TestActivityPubInboxAuth(t *testing.T) {
 	})
 }
 
+type stubResolver map[string][]netip.Addr
+
+func (s stubResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	ips, ok := s[host]
+	if !ok {
+		return nil, fmt.Errorf("no such host %q", host)
+	}
+	return ips, nil
+}
+
+func TestActivityPubSSRF(t *testing.T) {
+	t.Run("validateRemoteURL rejects unsafe URLs", func(t *testing.T) {
+		bad := []string{
+			"",
+			"http://example.com/inbox",
+			"file:///etc/passwd",
+			"ftp://example.com/a",
+			"https://",
+			"https://user:pass@example.com/inbox",
+			"https://user@example.com/inbox",
+			"https://localhost/inbox",
+			"https://localhost./inbox",
+			"https://sub.localhost/inbox",
+			"https://service.local/inbox",
+			"https://meta.internal/inbox",
+			"https://127.0.0.1/inbox",
+			"https://127.1.2.3/inbox",
+			"https://[::1]/inbox",
+			"https://[::ffff:127.0.0.1]/inbox",
+			"https://10.0.0.1/inbox",
+			"https://172.16.0.1/inbox",
+			"https://192.168.1.1/inbox",
+			"https://169.254.169.254/latest/meta-data/",
+			"https://100.64.0.1/inbox",
+			"https://0.0.0.0/inbox",
+			"https://[fc00::1]/inbox",
+			"https://[fe80::1]/inbox",
+			"https://[64:ff9b::127.0.0.1]/inbox",
+			"https://example.com:99999/inbox",
+		}
+		for _, u := range bad {
+			if _, err := validateRemoteURL(u); err == nil {
+				t.Errorf("validateRemoteURL(%q) succeeded, want error", u)
+			}
+		}
+
+		good := []string{
+			"https://mastodon.social/users/alice/inbox",
+			"https://example.com:8443/actor",
+			"https://93.184.216.34/inbox",
+			"https://[2606:4700:4700::1111]/inbox",
+		}
+		for _, u := range good {
+			if _, err := validateRemoteURL(u); err != nil {
+				t.Errorf("validateRemoteURL(%q) = %v, want nil", u, err)
+			}
+		}
+	})
+
+	t.Run("inbox keyId SSRF never connects to internal HTTP/HTTPS servers", func(t *testing.T) {
+		var hits atomic.Int32
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpSrv.Close()
+
+		httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpsSrv.Close()
+
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := router()
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","actor":"https://example.com/u","object":"https://sive.rs/d"}`)
+
+		for _, keyID := range []string{
+			httpSrv.URL + "/internal",
+			httpsSrv.URL + "/internal",
+			"https://localhost/internal",
+			"https://169.254.169.254/latest/meta-data/",
+		} {
+			req := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/activity+json")
+			sum := sha256.Sum256(body)
+			req.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(sum[:]))
+			req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			req.Host = "sive.rs"
+			req.Header.Set("Host", "sive.rs")
+			signer := httpsig.NewSigner(keyID, key, httpsig.RSASHA256, []string{"(request-target)", "host", "date", "digest"})
+			if err := signer.Sign(req); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("keyId %q: status = %d, want 401", keyID, rec.Code)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("internal servers received %d requests, want 0", hits.Load())
+		}
+	})
+
+	t.Run("safeDialContext blocks DNS resolving to private/loopback/link-local/mixed IPs", func(t *testing.T) {
+		resolver := stubResolver{
+			"loopback.example":   {netip.MustParseAddr("127.0.0.1")},
+			"linklocal.example":  {netip.MustParseAddr("169.254.169.254")},
+			"private.example":    {netip.MustParseAddr("10.0.0.5")},
+			"v4mapped.example":   {netip.MustParseAddr("::ffff:127.0.0.1")},
+			"mixed.example":      {netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")},
+			"v6loopback.example": {netip.MustParseAddr("::1")},
+			"cgnat.example":      {netip.MustParseAddr("100.64.0.1")},
+		}
+		dial := safeDialContext(&net.Dialer{Timeout: time.Second}, resolver)
+		for host := range resolver {
+			conn, err := dial(context.Background(), "tcp", net.JoinHostPort(host, "443"))
+			if err == nil {
+				conn.Close()
+				t.Errorf("dial(%q) succeeded, want blocked error", host)
+			}
+		}
+	})
+
+	t.Run("clients block HTTP redirects", func(t *testing.T) {
+		var targetHits atomic.Int32
+		targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer targetSrv.Close()
+
+		redirSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://target.example.com/secret", http.StatusFound)
+		}))
+		defer redirSrv.Close()
+
+		hc := newTestHTTPSClient(map[string]*httptest.Server{
+			"redir.example.com":  redirSrv,
+			"target.example.com": targetSrv,
+		})
+		resp, err := hc.Get("https://redir.example.com/start")
+		if err == nil {
+			resp.Body.Close()
+			t.Fatal("expected redirect to be rejected")
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("redirect target received %d hits, want 0", targetHits.Load())
+		}
+	})
+
+	t.Run("signedPost rejects internal and non-https URLs", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		for _, u := range []string{
+			srv.URL + "/inbox",
+			"https://127.0.0.1/inbox",
+			"https://169.254.169.254/inbox",
+			"http://example.com/inbox",
+		} {
+			if err := signedPost(u, []byte(`{}`)); err == nil {
+				t.Errorf("signedPost(%q) succeeded, want error", u)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("internal server received %d POSTs, want 0", hits.Load())
+		}
+	})
+}
+
+func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
+	actorKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&actorKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+
+	actorURL := "https://remote.example.com/users/alice"
+	var servedInbox atomic.Value
+	servedInbox.Store("https://remote.example.com/users/alice/inbox")
+	acceptCh := make(chan []byte, 4)
+
+	remoteSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/users/alice/inbox" {
+			b, _ := io.ReadAll(r.Body)
+			acceptCh <- b
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/activity+json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"@context": []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"},
+			"type":     "Person",
+			"id":       actorURL,
+			"inbox":    servedInbox.Load().(string),
+			"publicKey": map[string]any{
+				"id":           actorURL + "#main-key",
+				"owner":        actorURL,
+				"publicKeyPem": pubPEM,
+			},
+		})
+	}))
+	defer remoteSrv.Close()
+
+	testHC := newTestHTTPSClient(map[string]*httptest.Server{
+		"remote.example.com": remoteSrv,
+	})
+	origInbound := inboundClient
+	origOutbound := outboundHTTP
+	origLimiter := followLimiter
+	inboundClient = &apClient{hc: testHC}
+	outboundHTTP = testHC
+	followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
+	t.Cleanup(func() {
+		inboundClient = origInbound
+		outboundHTTP = origOutbound
+		followLimiter = origLimiter
+		_, _ = xx.DB.Exec("delete from followers where actor = $1", actorURL)
+		_, _ = xx.DB.Exec("delete from mentions where userid = $1", actorURL)
+	})
+
+	signReq := func(body []byte) *http.Request {
+		req := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/activity+json")
+		sum := sha256.Sum256(body)
+		req.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(sum[:]))
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		req.Host = "sive.rs"
+		req.Header.Set("Host", "sive.rs")
+		signer := httpsig.NewSigner(actorURL+"#main-key", actorKey, httpsig.RSASHA256, []string{"(request-target)", "host", "date", "digest"})
+		if err := signer.Sign(req); err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	mux := router()
+
+	t.Run("Follow rejects wrong target object", func(t *testing.T) {
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/bad","actor":"` + actorURL + `","object":"https://someone-else.example/u"}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(body))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%q", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("Follow rejects cross-origin remoteInbox", func(t *testing.T) {
+		servedInbox.Store("https://victim.other.example/inbox")
+		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/xorigin","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(body))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%q", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("Follow rejects non-https remoteInbox", func(t *testing.T) {
+		followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
+		servedInbox.Store("http://remote.example.com/users/alice/inbox")
+		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/http","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(body))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%q", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("valid Follow saves follower, sends Accept async, and enforces rate limit", func(t *testing.T) {
+		followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
+		servedInbox.Store("https://remote.example.com/users/alice/inbox")
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/1","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(body))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202; body=%q", rec.Code, rec.Body.String())
+		}
+		select {
+		case got := <-acceptCh:
+			if !strings.Contains(string(got), `"type":"Accept"`) {
+				t.Fatalf("unexpected Accept payload: %s", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for async Accept delivery")
+		}
+
+		// Second follow within limit succeeds
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, signReq(body))
+		if rec2.Code != http.StatusAccepted {
+			t.Fatalf("second follow status = %d, want 202", rec2.Code)
+		}
+		select {
+		case <-acceptCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for second async Accept delivery")
+		}
+
+		// Third follow exceeds per-origin limit (2/min)
+		rec3 := httptest.NewRecorder()
+		mux.ServeHTTP(rec3, signReq(body))
+		if rec3.Code != http.StatusTooManyRequests {
+			t.Fatalf("third follow status = %d, want 429; body=%q", rec3.Code, rec3.Body.String())
+		}
+	})
+
+	t.Run("Undo rejects wrong target and wrong embedded actor without deleting follower", func(t *testing.T) {
+		badTarget := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Undo","id":"` + actorURL + `/undo/badtarget","actor":"` + actorURL + `","object":{"type":"Follow","actor":"` + actorURL + `","object":"https://other.example/u"}}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(badTarget))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad target status = %d, want 400", rec.Code)
+		}
+
+		badActor := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Undo","id":"` + actorURL + `/undo/badactor","actor":"` + actorURL + `","object":{"type":"Follow","actor":"https://other.example/u","object":"https://sive.rs/d"}}`)
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, signReq(badActor))
+		if rec2.Code != http.StatusForbidden {
+			t.Fatalf("bad actor status = %d, want 403", rec2.Code)
+		}
+
+		var count int
+		if err := xx.DB.QueryRow("select count(*) from followers where actor = $1", actorURL).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("follower count = %d, want 1", count)
+		}
+	})
+
+	t.Run("Create rejects spoofed or missing attributedTo and accepts valid mention", func(t *testing.T) {
+		spoofed := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/1","actor":"` + actorURL + `","object":{"type":"Note","id":"` + actorURL + `/n/1","attributedTo":"https://someone-else.example/u","to":["https://sive.rs/d"],"content":"spoof"}}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(spoofed))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("spoofed attributedTo status = %d, want 403", rec.Code)
+		}
+
+		missingAttr := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/2","actor":"` + actorURL + `","object":{"type":"Note","id":"` + actorURL + `/n/2","to":["https://sive.rs/d"],"content":"no attr"}}`)
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, signReq(missingAttr))
+		if rec2.Code != http.StatusForbidden {
+			t.Fatalf("missing attributedTo status = %d, want 403", rec2.Code)
+		}
+
+		badNoteOrigin := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/3","actor":"` + actorURL + `","object":{"type":"Note","id":"https://other.example/n/3","attributedTo":"` + actorURL + `","to":["https://sive.rs/d"],"content":"bad origin"}}`)
+		rec3 := httptest.NewRecorder()
+		mux.ServeHTTP(rec3, signReq(badNoteOrigin))
+		if rec3.Code != http.StatusForbidden {
+			t.Fatalf("bad note origin status = %d, want 403", rec3.Code)
+		}
+
+		valid := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/4","actor":"` + actorURL + `","object":{"type":"Note","id":"` + actorURL + `/n/4","attributedTo":"` + actorURL + `","to":["https://sive.rs/d"],"content":"hello derek"}}`)
+		rec4 := httptest.NewRecorder()
+		mux.ServeHTTP(rec4, signReq(valid))
+		if rec4.Code != http.StatusOK {
+			t.Fatalf("valid mention status = %d, want 200; body=%q", rec4.Code, rec4.Body.String())
+		}
+
+		var count int
+		if err := xx.DB.QueryRow("select count(*) from mentions where userid = $1", actorURL).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("mentions count = %d, want 1", count)
+		}
+	})
+}
+
+func TestDeliverToInboxesDedupAndConcurrency(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	origOutbound := outboundHTTP
+	outboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
+		"a.example.com": srv,
+		"b.example.com": srv,
+		"c.example.com": srv,
+		"d.example.com": srv,
+	})
+	t.Cleanup(func() { outboundHTTP = origOutbound })
+
+	inboxes := []string{
+		"https://a.example.com/inbox",
+		"https://a.example.com/inbox", // duplicate
+		"https://b.example.com/inbox",
+		"https://c.example.com/inbox",
+		"https://d.example.com/inbox",
+		"https://a.example.com/inbox", // duplicate
+	}
+	start := time.Now()
+	deliverToInboxes(inboxes, []byte(`{"type":"Create"}`))
+	elapsed := time.Since(start)
+
+	if hits.Load() != 4 {
+		t.Fatalf("deliveries = %d, want 4 (deduplicated)", hits.Load())
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("delivery took %v, expected concurrent execution (<500ms)", elapsed)
+	}
+}
+
 func TestMentionsMe(t *testing.T) {
 	noteSingleTag := &vocab.Object{
 		Tag: &vocab.Link{Type: vocab.MentionType, Href: vocab.IRI(ActorID)},
@@ -527,6 +991,7 @@ insert into people (id, name) values (2, 'Dos');
 
 insert into followers (id, person_id, actor, inbox, profile, pubkey) values (1, 1, 'https://localhost.uno/', 'https://localhost.uno/inbox', '{}', 'xunox');
 insert into followers (id, person_id, actor, inbox, profile, pubkey) values (2, 2, 'https://localhost.dos/', 'https://localhost.dos/inbox', '{}', 'xdosx');
+select setval(pg_get_serial_sequence('followers', 'id'), (select coalesce(max(id), 1) from followers));
 `
 
 const PGTEARDOWN = `
