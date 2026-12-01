@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -30,6 +31,7 @@ import (
 	"github.com/dunglas/httpsfv"
 	vocab "github.com/go-ap/activitypub"
 	"github.com/go-ap/auth"
+	"github.com/go-ap/filters"
 	"github.com/go-ap/httpsig"
 	"sive.rs/sivers/internal/xx"
 )
@@ -49,10 +51,20 @@ const (
 	maxFollowers           = 10000
 	maxDeliveryConcurrency = 8
 	maxAcceptConcurrency   = 8
+	maxInboxConcurrency    = 8
+	maxRFCSignatureLabels  = 2
+	inboxWindow            = time.Minute
+	inboxPerIPLimit        = 60
+	inboxGlobalLimit       = 180
+	inboxVerifyTimeout     = 8 * time.Second
+	remoteKeyCacheSize     = 256
+	remoteKeyCacheTTL      = 5 * time.Minute
 	followWindow           = time.Minute
 	followPerOriginLimit   = 10
 	followGlobalLimit      = 60
 )
+
+type inboxKeyIDsCtxKey struct{}
 
 type apClient struct {
 	hc *http.Client
@@ -73,6 +85,9 @@ var (
 	outboundHTTP    *http.Client
 	inboundClient   *apClient
 	inboundVerifier actorVerifier
+	inboxLimiter    = newRateLimiter(inboxWindow, inboxPerIPLimit, inboxGlobalLimit)
+	inboxSem        = make(chan struct{}, maxInboxConcurrency)
+	remoteKeys      = newRemoteKeyCache(remoteKeyCacheSize, remoteKeyCacheTTL)
 	followLimiter   = newFollowRateLimiter(followWindow, followPerOriginLimit, followGlobalLimit)
 	acceptSem       = make(chan struct{}, maxAcceptConcurrency)
 	asContext       = []string{"https://www.w3.org/ns/activitystreams"}
@@ -112,13 +127,21 @@ func InitActivityPub() error {
 
 	inboundClient = &apClient{hc: &http.Client{
 		Transport:     safeTransport,
-		Timeout:       10 * time.Second,
+		Timeout:       inboxVerifyTimeout,
 		CheckRedirect: disallowRedirects,
 	}}
 	// Create a fresh verifier per request because go-ap/auth's RFC 9421 verifier
 	// stores the resolved actor on a mutable field of its key loader.
 	inboundVerifier = actorVerifierFunc(func(r *http.Request) (vocab.Actor, error) {
-		return auth.HTTPSignature(auth.WithClient(inboundClient)).Verify(r)
+		ctx, cancel := context.WithTimeout(r.Context(), inboxVerifyTimeout)
+		defer cancel()
+		keyIDs, _ := r.Context().Value(inboxKeyIDsCtxKey{}).([]string)
+		vc := newVerifyAPClient(ctx, inboundClient, keyIDs)
+		opts := []auth.InitFn{auth.WithClient(vc)}
+		if ks := newCachedKeyStore(remoteKeys, keyIDs); ks != nil {
+			opts = append(opts, auth.WithStorage(ks))
+		}
+		return auth.HTTPSignature(opts...).Verify(r)
 	})
 
 	return nil
@@ -370,6 +393,18 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !inboxLimiter.allow(clientIP(r)) {
+		http.Error(w, "too many inbox requests", http.StatusTooManyRequests)
+		return
+	}
+	select {
+	case inboxSem <- struct{}{}:
+		defer func() { <-inboxSem }()
+	default:
+		http.Error(w, "inbox busy", http.StatusServiceUnavailable)
+		return
+	}
+
 	origBody := http.MaxBytesReader(w, r.Body, maxInboxBodyBytes)
 	defer origBody.Close()
 	body, err := io.ReadAll(origBody)
@@ -406,14 +441,20 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "inbox signature key invalid", 401)
 			return
 		}
+		if !sameOrigin(keyID, keyIDs[0]) {
+			http.Error(w, "inbox signature key origin mismatch", 401)
+			return
+		}
 	}
 
 	// Replace body so the RFC 9421 verifier can read it for Content-Digest verification.
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.GetBody = nil
 
+	verifyReq := r.WithContext(context.WithValue(r.Context(), inboxKeyIDsCtxKey{}, keyIDs))
+
 	// ── Verify inbound request using go-ap/auth (HTTP Signatures) ──
-	remoteActor, err := inboundVerifier.Verify(r)
+	remoteActor, err := inboundVerifier.Verify(verifyReq)
 	if err != nil || remoteActor.ID == vocab.PublicNS {
 		http.Error(w, "inbox signature verification failed", 401)
 		return
@@ -429,6 +470,9 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "inbox signature key origin mismatch", 401)
 			return
 		}
+	}
+	if allSameString(keyIDs) {
+		remoteKeys.put(keyIDs[0], remoteActor)
 	}
 
 	it, err := vocab.UnmarshalJSON(body)
@@ -465,24 +509,21 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		remoteInbox := itemToString(remoteActor.Inbox)
 		var profile []byte
 
-		if remoteInbox == "" {
-			// Dereference actor if metadata is missing
-			a, p, err := fetchActor(actorURL)
-			if err != nil {
+		a, p, err := fetchActorContext(r.Context(), actorURL)
+		if err != nil {
+			if remoteInbox == "" {
 				http.Error(w, "cannot fetch actor", http.StatusBadGateway)
 				return
 			}
+		} else {
 			if a.ID.String() != actorURL {
 				http.Error(w, "actor id mismatch", http.StatusBadGateway)
 				return
 			}
-			remoteInbox = itemToString(a.Inbox)
-			profile = p
-		} else {
-			a, p, err := fetchActor(actorURL)
-			if err == nil && a.ID.String() == actorURL {
-				profile = p
+			if freshInbox := itemToString(a.Inbox); freshInbox != "" {
+				remoteInbox = freshInbox
 			}
+			profile = p
 		}
 
 		if _, err := validateRemoteURL(remoteInbox); err != nil || !sameOrigin(remoteInbox, actorURL) {
@@ -507,7 +548,7 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		_, err := xx.DB.Exec(
+		_, err = xx.DB.Exec(
 			"insert into followers (actor, inbox, profile) values ($1, $2, $3) on conflict (actor) do update set inbox = $2, profile = $3",
 			actorURL, remoteInbox, profile,
 		)
@@ -807,7 +848,11 @@ func itemRefEquals(it vocab.Item, want string) bool {
 }
 
 func fetchActor(actorURL string) (*vocab.Actor, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return fetchActorContext(context.Background(), actorURL)
+}
+
+func fetchActorContext(parent context.Context, actorURL string) (*vocab.Actor, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, inboxVerifyTimeout)
 	defer cancel()
 
 	resp, err := inboundClient.CtxGet(ctx, actorURL)
@@ -980,6 +1025,9 @@ func validateRFCSignatureRequest(r *http.Request) ([]string, error) {
 	names := dict.Names()
 	if len(names) == 0 {
 		return nil, fmt.Errorf("empty Signature-Input dictionary")
+	}
+	if len(names) > maxRFCSignatureLabels {
+		return nil, fmt.Errorf("too many signatures in Signature-Input (%d > %d)", len(names), maxRFCSignatureLabels)
 	}
 
 	var keyIDs []string
@@ -1155,12 +1203,64 @@ func isPublicIP(ip netip.Addr) bool {
 	return true
 }
 
+var localPublicHosts = []string{
+	inboxHost,
+	"nownownow.com",
+	"sivers.org",
+}
+
+// Collected at init before OpenBSD pledge() restricts interface enumeration.
+var localPublicIPs = collectLocalPublicIPs()
+
+func collectLocalPublicIPs() map[netip.Addr]struct{} {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	res := make(map[netip.Addr]struct{})
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			addr = addr.Unmap()
+			if isPublicIP(addr) {
+				res[addr] = struct{}{}
+			}
+		}
+	}
+	return res
+}
+
+func isAllowedRemoteIP(ip netip.Addr) bool {
+	if !isPublicIP(ip) {
+		return false
+	}
+	_, isLocal := localPublicIPs[ip.Unmap()]
+	return !isLocal
+}
+
 func isBlockedHostname(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(host), ".")
-	return h == "" || h == "localhost" ||
+	h := strings.TrimRight(strings.ToLower(host), ".")
+	if h == "" || h == "localhost" ||
 		strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") ||
-		strings.HasSuffix(h, ".internal")
+		strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	for _, localHost := range localPublicHosts {
+		if h == localHost || strings.HasSuffix(h, "."+localHost) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateRemoteURL(rawURL string) (*url.URL, error) {
@@ -1181,15 +1281,12 @@ func validateRemoteURL(rawURL string) (*url.URL, error) {
 	if host == "" {
 		return nil, fmt.Errorf("missing host")
 	}
-	if p := u.Port(); p != "" {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 1 || n > 65535 {
-			return nil, fmt.Errorf("invalid port %q", p)
-		}
+	if p := u.Port(); p != "" && p != "443" {
+		return nil, fmt.Errorf("port %q not allowed", p)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if !isPublicIP(ip) {
-			return nil, fmt.Errorf("non-public IP %s not allowed", ip)
+		if !isAllowedRemoteIP(ip) {
+			return nil, fmt.Errorf("IP %s not allowed", ip)
 		}
 		return u, nil
 	}
@@ -1272,9 +1369,12 @@ func safeDialContext(dialer *net.Dialer, resolver netIPResolver) func(ctx contex
 		if err != nil {
 			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
 		}
+		if port != "443" {
+			return nil, fmt.Errorf("blocked connection to non-443 port %q", port)
+		}
 		if ip, err := netip.ParseAddr(host); err == nil {
-			if !isPublicIP(ip) {
-				return nil, fmt.Errorf("blocked connection to non-public IP %s", ip)
+			if !isAllowedRemoteIP(ip) {
+				return nil, fmt.Errorf("blocked connection to disallowed IP %s", ip)
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
@@ -1289,8 +1389,8 @@ func safeDialContext(dialer *net.Dialer, resolver netIPResolver) func(ctx contex
 			return nil, fmt.Errorf("no IP addresses resolved for host %q", host)
 		}
 		for _, ip := range ips {
-			if !isPublicIP(ip) {
-				return nil, fmt.Errorf("blocked connection to host %q resolving to non-public IP %s", host, ip)
+			if !isAllowedRemoteIP(ip) {
+				return nil, fmt.Errorf("blocked connection to host %q resolving to disallowed IP %s", host, ip)
 			}
 		}
 		var lastErr error
@@ -1319,22 +1419,26 @@ func newSafeTransport(resolver netIPResolver) http.RoundTripper {
 	return &safeRoundTripper{base: base}
 }
 
-type followRateLimiter struct {
+type rateLimiter struct {
 	mu          sync.Mutex
 	window      time.Duration
-	perOrigin   int
+	perKey      int
 	globalLimit int
-	origins     map[string][]time.Time
+	buckets     map[string][]time.Time
 	global      []time.Time
 }
 
-func newFollowRateLimiter(window time.Duration, perOrigin, globalLimit int) *followRateLimiter {
-	return &followRateLimiter{
+func newRateLimiter(window time.Duration, perKey, globalLimit int) *rateLimiter {
+	return &rateLimiter{
 		window:      window,
-		perOrigin:   perOrigin,
+		perKey:      perKey,
 		globalLimit: globalLimit,
-		origins:     make(map[string][]time.Time),
+		buckets:     make(map[string][]time.Time),
 	}
+}
+
+func newFollowRateLimiter(window time.Duration, perOrigin, globalLimit int) *rateLimiter {
+	return newRateLimiter(window, perOrigin, globalLimit)
 }
 
 func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
@@ -1348,7 +1452,7 @@ func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
 	return append(ts[:0], ts[i:]...)
 }
 
-func (rl *followRateLimiter) allow(origin string) bool {
+func (rl *rateLimiter) allow(key string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -1360,25 +1464,275 @@ func (rl *followRateLimiter) allow(origin string) bool {
 		return false
 	}
 
-	if len(rl.origins) > rl.globalLimit*2 {
-		for k, ts := range rl.origins {
+	if len(rl.buckets) > rl.globalLimit*2 {
+		for k, ts := range rl.buckets {
 			ts = pruneTimes(ts, cutoff)
 			if len(ts) == 0 {
-				delete(rl.origins, k)
+				delete(rl.buckets, k)
 			} else {
-				rl.origins[k] = ts
+				rl.buckets[k] = ts
 			}
 		}
 	}
 
-	ts := pruneTimes(rl.origins[origin], cutoff)
-	if len(ts) >= rl.perOrigin {
-		rl.origins[origin] = ts
+	ts := pruneTimes(rl.buckets[key], cutoff)
+	if len(ts) >= rl.perKey {
+		if len(ts) == 0 {
+			delete(rl.buckets, key)
+		} else {
+			rl.buckets[key] = ts
+		}
 		return false
 	}
-	rl.origins[origin] = append(ts, now)
+	rl.buckets[key] = append(ts, now)
 	rl.global = append(rl.global, now)
 	return true
+}
+
+func clientIP(r *http.Request) string {
+	if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
+		if addr, err := netip.ParseAddr(ip); err == nil {
+			return addr.Unmap().String()
+		}
+		return ip
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addr.Unmap().String()
+		}
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func allSameString(xs []string) bool {
+	if len(xs) == 0 {
+		return false
+	}
+	for _, x := range xs[1:] {
+		if x != xs[0] {
+			return false
+		}
+	}
+	return true
+}
+
+type verifyAPClient struct {
+	base          *apClient
+	ctx           context.Context
+	allowedOrigin string
+
+	mu         sync.Mutex
+	lastOrigin string
+}
+
+func newVerifyAPClient(ctx context.Context, base *apClient, keyIDs []string) *verifyAPClient {
+	allowedOrigin := ""
+	if len(keyIDs) > 0 {
+		allowedOrigin = urlOrigin(keyIDs[0])
+	}
+	return &verifyAPClient{
+		base:          base,
+		ctx:           ctx,
+		allowedOrigin: allowedOrigin,
+	}
+}
+
+func (c *verifyAPClient) Do(req *http.Request) (*http.Response, error) {
+	if c.base == nil {
+		return nil, fmt.Errorf("missing inbound client")
+	}
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("missing request url")
+	}
+	rawURL := req.URL.String()
+	if _, err := validateRemoteURL(rawURL); err != nil {
+		return nil, fmt.Errorf("invalid url %q: %w", rawURL, err)
+	}
+	origin := urlOrigin(rawURL)
+	if origin == "" {
+		return nil, fmt.Errorf("invalid origin for %q", rawURL)
+	}
+	if c.allowedOrigin != "" && origin != c.allowedOrigin {
+		return nil, fmt.Errorf("key fetch origin %q does not match allowed origin %q", origin, c.allowedOrigin)
+	}
+	c.mu.Lock()
+	c.lastOrigin = origin
+	c.mu.Unlock()
+
+	return c.base.Do(req.Clone(c.ctx))
+}
+
+func (c *verifyAPClient) CtxLoadIRI(_ context.Context, iri vocab.IRI) (vocab.Item, error) {
+	if c.base == nil {
+		return nil, fmt.Errorf("missing inbound client")
+	}
+	rawURL := iri.String()
+	if _, err := validateRemoteURL(rawURL); err != nil {
+		return nil, fmt.Errorf("invalid url %q: %w", rawURL, err)
+	}
+	c.mu.Lock()
+	expectedOrigin := c.lastOrigin
+	c.mu.Unlock()
+	if expectedOrigin == "" {
+		expectedOrigin = c.allowedOrigin
+	}
+	if expectedOrigin == "" || urlOrigin(rawURL) != expectedOrigin {
+		return nil, fmt.Errorf("cross-origin key owner %q does not match key origin %q", rawURL, expectedOrigin)
+	}
+	return c.base.CtxLoadIRI(c.ctx, iri)
+}
+
+type cachedKeyEntry struct {
+	keyID     string
+	actor     vocab.Actor
+	expiresAt time.Time
+}
+
+type remoteKeyCache struct {
+	mu      sync.Mutex
+	maxSize int
+	ttl     time.Duration
+	ll      *list.List
+	entries map[string]*list.Element
+}
+
+func newRemoteKeyCache(maxSize int, ttl time.Duration) *remoteKeyCache {
+	return &remoteKeyCache{
+		maxSize: maxSize,
+		ttl:     ttl,
+		ll:      list.New(),
+		entries: make(map[string]*list.Element),
+	}
+}
+
+func (c *remoteKeyCache) get(keyID string) (vocab.Actor, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	elem, ok := c.entries[keyID]
+	if !ok {
+		return vocab.Actor{}, false
+	}
+	entry := elem.Value.(*cachedKeyEntry)
+	if time.Now().After(entry.expiresAt) {
+		c.ll.Remove(elem)
+		delete(c.entries, keyID)
+		return vocab.Actor{}, false
+	}
+	c.ll.MoveToFront(elem)
+	return entry.actor, true
+}
+
+func (c *remoteKeyCache) put(keyID string, actor vocab.Actor) {
+	if keyID == "" || c.maxSize <= 0 || c.ttl <= 0 || actor.PublicKey.PublicKeyPem == "" {
+		return
+	}
+	minimal := vocab.Actor{
+		ID:        actor.ID,
+		Type:      actor.Type,
+		PublicKey: actor.PublicKey,
+	}
+	if inbox := itemToString(actor.Inbox); inbox != "" {
+		minimal.Inbox = vocab.IRI(inbox)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now()
+	if elem, ok := c.entries[keyID]; ok {
+		entry := elem.Value.(*cachedKeyEntry)
+		if !now.After(entry.expiresAt) &&
+			entry.actor.ID == minimal.ID &&
+			entry.actor.PublicKey.PublicKeyPem == minimal.PublicKey.PublicKeyPem {
+			c.ll.MoveToFront(elem)
+			return
+		}
+		entry.actor = minimal
+		entry.expiresAt = now.Add(c.ttl)
+		c.ll.MoveToFront(elem)
+		return
+	}
+	elem := c.ll.PushFront(&cachedKeyEntry{
+		keyID:     keyID,
+		actor:     minimal,
+		expiresAt: now.Add(c.ttl),
+	})
+	c.entries[keyID] = elem
+	for c.ll.Len() > c.maxSize {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		evicted := back.Value.(*cachedKeyEntry)
+		c.ll.Remove(back)
+		delete(c.entries, evicted.keyID)
+	}
+}
+
+func (c *remoteKeyCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	clear(c.entries)
+}
+
+var errKeyCacheMiss = errors.New("key not in cache")
+
+type cachedKeyStore struct {
+	cache  *remoteKeyCache
+	byBase map[string]string
+}
+
+func stripFragment(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	if u.Fragment != "" {
+		u.Fragment = ""
+		return u.String()
+	}
+	return rawURL
+}
+
+func newCachedKeyStore(cache *remoteKeyCache, keyIDs []string) *cachedKeyStore {
+	if cache == nil || len(keyIDs) == 0 {
+		return nil
+	}
+	byBase := make(map[string]string, len(keyIDs))
+	ambiguous := make(map[string]bool)
+	for _, keyID := range keyIDs {
+		base := stripFragment(keyID)
+		if base == "" {
+			continue
+		}
+		if prev, exists := byBase[base]; exists && prev != keyID {
+			ambiguous[base] = true
+			continue
+		}
+		byBase[base] = keyID
+	}
+	for base := range ambiguous {
+		delete(byBase, base)
+	}
+	if len(byBase) == 0 {
+		return nil
+	}
+	return &cachedKeyStore{cache: cache, byBase: byBase}
+}
+
+func (s *cachedKeyStore) Load(iri vocab.IRI, _ ...filters.Check) (vocab.Item, error) {
+	keyID, ok := s.byBase[iri.String()]
+	if !ok {
+		return nil, errKeyCacheMiss
+	}
+	actor, ok := s.cache.get(keyID)
+	if !ok {
+		return nil, errKeyCacheMiss
+	}
+	return &actor, nil
 }
 
 // matchPostID extracts a tweet ID from an exact https://sive.rs/d/posts/{id} URL.

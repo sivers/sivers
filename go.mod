@@ -8,6 +8,7 @@ require (
 	github.com/dunglas/httpsfv v1.1.2
 	github.com/go-ap/activitypub v0.0.0-20261117195929-f28d9e613601
 	github.com/go-ap/auth v0.0.0-20261130124356-3b2dbca504f4
+	github.com/go-ap/filters v0.0.0-20261120081820-5ee59de928b0
 	github.com/go-ap/httpsig v0.0.0-20221203064646-3647b4d88fdf
 	github.com/lib/pq v1.12.3
 	golang.org/x/sys v0.50.0
@@ -23,7 +24,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/go-ap/client v0.0.0-20261120081857-63bcf50ed653 // indirect
 	github.com/go-ap/errors v0.0.0-20261107170344-5391268d9d2c // indirect
-	github.com/go-ap/filters v0.0.0-20261120081820-5ee59de928b0 // indirect
 	github.com/go-ap/jsonld v0.0.0-20261107170435-a7bb5ba3f894 // indirect
 	github.com/go-fed/httpsig v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

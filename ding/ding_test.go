@@ -500,6 +500,13 @@ func TestActivityPubSSRF(t *testing.T) {
 			"https://sub.localhost/inbox",
 			"https://service.local/inbox",
 			"https://meta.internal/inbox",
+			"https://sive.rs/d",
+			"https://sive.rs./d",
+			"https://SIVE.RS/d",
+			"https://sub.sive.rs/d",
+			"https://nownownow.com/u",
+			"https://my.nownownow.com/u",
+			"https://sivers.org/u",
 			"https://127.0.0.1/inbox",
 			"https://127.1.2.3/inbox",
 			"https://[::1]/inbox",
@@ -513,6 +520,9 @@ func TestActivityPubSSRF(t *testing.T) {
 			"https://[fc00::1]/inbox",
 			"https://[fe80::1]/inbox",
 			"https://[64:ff9b::127.0.0.1]/inbox",
+			"https://example.com:80/actor",
+			"https://example.com:22/actor",
+			"https://example.com:8443/actor",
 			"https://example.com:99999/inbox",
 		}
 		for _, u := range bad {
@@ -523,7 +533,7 @@ func TestActivityPubSSRF(t *testing.T) {
 
 		good := []string{
 			"https://mastodon.social/users/alice/inbox",
-			"https://example.com:8443/actor",
+			"https://example.com:443/actor",
 			"https://93.184.216.34/inbox",
 			"https://[2606:4700:4700::1111]/inbox",
 		}
@@ -583,15 +593,27 @@ func TestActivityPubSSRF(t *testing.T) {
 		}
 	})
 
-	t.Run("safeDialContext blocks DNS resolving to private/loopback/link-local/mixed IPs", func(t *testing.T) {
+	t.Run("safeDialContext blocks DNS resolving to private/loopback/link-local/mixed/local-public IPs and non-443 ports", func(t *testing.T) {
+		origLocalIPs := localPublicIPs
+		localPublicIPs = map[netip.Addr]struct{}{
+			netip.MustParseAddr("198.51.100.77"): {},
+			netip.MustParseAddr("93.184.216.99"): {},
+		}
+		t.Cleanup(func() { localPublicIPs = origLocalIPs })
+
+		if _, err := validateRemoteURL("https://93.184.216.99/actor"); err == nil {
+			t.Error("validateRemoteURL allowed local public IP, want error")
+		}
+
 		resolver := stubResolver{
-			"loopback.example":   {netip.MustParseAddr("127.0.0.1")},
-			"linklocal.example":  {netip.MustParseAddr("169.254.169.254")},
-			"private.example":    {netip.MustParseAddr("10.0.0.5")},
-			"v4mapped.example":   {netip.MustParseAddr("::ffff:127.0.0.1")},
-			"mixed.example":      {netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")},
-			"v6loopback.example": {netip.MustParseAddr("::1")},
-			"cgnat.example":      {netip.MustParseAddr("100.64.0.1")},
+			"loopback.example":    {netip.MustParseAddr("127.0.0.1")},
+			"linklocal.example":   {netip.MustParseAddr("169.254.169.254")},
+			"private.example":     {netip.MustParseAddr("10.0.0.5")},
+			"v4mapped.example":    {netip.MustParseAddr("::ffff:127.0.0.1")},
+			"mixed.example":       {netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")},
+			"v6loopback.example":  {netip.MustParseAddr("::1")},
+			"cgnat.example":       {netip.MustParseAddr("100.64.0.1")},
+			"localpublic.example": {netip.MustParseAddr("93.184.216.99")},
 		}
 		dial := safeDialContext(&net.Dialer{Timeout: time.Second}, resolver)
 		for host := range resolver {
@@ -600,6 +622,14 @@ func TestActivityPubSSRF(t *testing.T) {
 				conn.Close()
 				t.Errorf("dial(%q) succeeded, want blocked error", host)
 			}
+		}
+		if conn, err := dial(context.Background(), "tcp", "93.184.216.34:8443"); err == nil {
+			conn.Close()
+			t.Error("dial to port 8443 succeeded, want blocked error")
+		}
+		if conn, err := dial(context.Background(), "tcp", "sive.rs:443"); err == nil {
+			conn.Close()
+			t.Error("dial to sive.rs succeeded, want blocked error")
 		}
 	})
 
@@ -1145,6 +1175,451 @@ func TestHTTPServerConfig(t *testing.T) {
 	if srv.MaxHeaderBytes <= 0 || srv.MaxHeaderBytes > 1<<20 {
 		t.Fatalf("MaxHeaderBytes = %d, want bounded positive value", srv.MaxHeaderBytes)
 	}
+}
+
+func TestActivityPubInboxHardening(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+
+	signDraft := func(keyID string, body []byte) *http.Request {
+		req := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/activity+json")
+		sum := sha256.Sum256(body)
+		req.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(sum[:]))
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		req.Host = "sive.rs"
+		req.Header.Set("Host", "sive.rs")
+		signer := httpsig.NewSigner(keyID, key, httpsig.RSASHA256, []string{"(request-target)", "host", "date", "digest"})
+		if err := signer.Sign(req); err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	mux := router()
+
+	t.Run("enforces per-IP and global rate limit before outbound key fetch", func(t *testing.T) {
+		var remoteHits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			remoteHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		origInbound := inboundClient
+		origLimiter := inboxLimiter
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"ratelimit.example.com": srv,
+		})}
+		inboxLimiter = newRateLimiter(time.Minute, 2, 3)
+		t.Cleanup(func() {
+			inboundClient = origInbound
+			inboxLimiter = origLimiter
+		})
+
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://ratelimit.example.com/u","object":{"type":"Note","content":"hi"}}`)
+		sendFrom := func(ip string) int {
+			req := signDraft("https://ratelimit.example.com/u#main-key", body)
+			req.Header.Set("X-Real-IP", ip)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			return rec.Code
+		}
+
+		if code := sendFrom("203.0.113.10"); code != http.StatusUnauthorized {
+			t.Fatalf("req 1 status = %d, want 401", code)
+		}
+		if code := sendFrom("203.0.113.10"); code != http.StatusUnauthorized {
+			t.Fatalf("req 2 status = %d, want 401", code)
+		}
+		// 3rd request from same IP exceeds per-IP limit (2).
+		if code := sendFrom("203.0.113.10"); code != http.StatusTooManyRequests {
+			t.Fatalf("req 3 (same IP) status = %d, want 429", code)
+		}
+		// Different IP still allowed up to global limit (3).
+		if code := sendFrom("203.0.113.11"); code != http.StatusUnauthorized {
+			t.Fatalf("req 4 (new IP) status = %d, want 401", code)
+		}
+		// Another new IP exceeds global limit (3).
+		if code := sendFrom("203.0.113.12"); code != http.StatusTooManyRequests {
+			t.Fatalf("req 5 (global cap) status = %d, want 429", code)
+		}
+		if got := remoteHits.Load(); got != 3 {
+			t.Fatalf("remote key server hits = %d, want 3 (rate-limited requests must not fetch)", got)
+		}
+	})
+
+	t.Run("enforces inbox concurrency semaphore before outbound key fetch", func(t *testing.T) {
+		var remoteHits atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			remoteHits.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		origInbound := inboundClient
+		origLimiter := inboxLimiter
+		origSem := inboxSem
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"busy.example.com": srv,
+		})}
+		inboxLimiter = newRateLimiter(time.Minute, 10, 20)
+		inboxSem = make(chan struct{}, 1)
+		t.Cleanup(func() {
+			inboundClient = origInbound
+			inboxLimiter = origLimiter
+			inboxSem = origSem
+		})
+
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://busy.example.com/u","object":{"type":"Note","content":"hi"}}`)
+		done := make(chan int, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, signDraft("https://busy.example.com/u#main-key", body))
+			done <- rec.Code
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first request to enter remote fetch")
+		}
+
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, signDraft("https://busy.example.com/u#main-key", body))
+		if rec2.Code != http.StatusServiceUnavailable {
+			t.Fatalf("concurrent request status = %d, want 503", rec2.Code)
+		}
+		if got := remoteHits.Load(); got != 1 {
+			t.Fatalf("remote hits while busy = %d, want 1", got)
+		}
+
+		close(release)
+		if code := <-done; code != http.StatusUnauthorized {
+			t.Fatalf("first request status = %d, want 401", code)
+		}
+	})
+
+	t.Run("propagates request context cancellation to outbound key fetch", func(t *testing.T) {
+		started := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		origInbound := inboundClient
+		origLimiter := inboxLimiter
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"slow.example.com": srv,
+		})}
+		inboxLimiter = newRateLimiter(time.Minute, 10, 20)
+		t.Cleanup(func() {
+			inboundClient = origInbound
+			inboxLimiter = origLimiter
+		})
+
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://slow.example.com/u","object":{"type":"Note","content":"hi"}}`)
+		ctx, cancel := context.WithCancel(context.Background())
+		req := signDraft("https://slow.example.com/u#main-key", body).WithContext(ctx)
+
+		done := make(chan int, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			done <- rec.Code
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for slow key fetch to start")
+		}
+		cancel()
+
+		select {
+		case code := <-done:
+			if code != http.StatusUnauthorized {
+				t.Fatalf("canceled request status = %d, want 401", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("apInbox did not cancel outbound key fetch promptly when request context was canceled")
+		}
+	})
+
+	t.Run("rejects cross-origin key.Owner before fetching owner and allows same-origin key.Owner", func(t *testing.T) {
+		var victimHits atomic.Int32
+		victimActorURL := "https://victim-owner.example.com/actor"
+		victimSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			victimHits.Add(1)
+			w.Header().Set("Content-Type", "application/activity+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context": []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"},
+				"type":     "Person",
+				"id":       victimActorURL,
+				"publicKey": map[string]any{
+					"id":           victimActorURL + "#main-key",
+					"owner":        victimActorURL,
+					"publicKeyPem": pubPEM,
+				},
+			})
+		}))
+		defer victimSrv.Close()
+
+		attackerKeyURL := "https://attacker-owner.example.com/key"
+		attackerSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/activity+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context":     "https://w3id.org/security/v1",
+				"id":           attackerKeyURL,
+				"owner":        victimActorURL,
+				"publicKeyPem": pubPEM,
+			})
+		}))
+		defer attackerSrv.Close()
+
+		sameKeyURL := "https://same-owner.example.com/keys/1"
+		sameActorURL := "https://same-owner.example.com/users/bob"
+		sameSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/activity+json")
+			if r.URL.Path == "/keys/1" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"@context":     "https://w3id.org/security/v1",
+					"id":           sameKeyURL,
+					"owner":        sameActorURL,
+					"publicKeyPem": pubPEM,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context": []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"},
+				"type":     "Person",
+				"id":       sameActorURL,
+				"inbox":    sameActorURL + "/inbox",
+				"publicKey": map[string]any{
+					"id":           sameKeyURL,
+					"owner":        sameActorURL,
+					"publicKeyPem": pubPEM,
+				},
+			})
+		}))
+		defer sameSrv.Close()
+
+		origInbound := inboundClient
+		origLimiter := inboxLimiter
+		origCache := remoteKeys
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"victim-owner.example.com":   victimSrv,
+			"attacker-owner.example.com": attackerSrv,
+			"same-owner.example.com":     sameSrv,
+		})}
+		inboxLimiter = newRateLimiter(time.Minute, 20, 40)
+		remoteKeys = newRemoteKeyCache(remoteKeyCacheSize, remoteKeyCacheTTL)
+		t.Cleanup(func() {
+			inboundClient = origInbound
+			inboxLimiter = origLimiter
+			remoteKeys = origCache
+		})
+
+		xBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + victimActorURL + `","object":{"type":"Note","content":"hi"}}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signDraft(attackerKeyURL, xBody))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("cross-origin owner status = %d, want 401", rec.Code)
+		}
+		if got := victimHits.Load(); got != 0 {
+			t.Fatalf("victim owner server received %d fetches, want 0", got)
+		}
+
+		sameBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + sameActorURL + `","object":{"type":"Note","content":"hi"}}`)
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, signDraft(sameKeyURL, sameBody))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("same-origin owner status = %d, want 200; body=%q", rec2.Code, rec2.Body.String())
+		}
+	})
+
+	t.Run("rejects Signature-Input with too many labels or mismatched origins before fetching", func(t *testing.T) {
+		var remoteHits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			remoteHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		origInbound := inboundClient
+		origLimiter := inboxLimiter
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"multi-a.example.com": srv,
+			"multi-b.example.com": srv,
+		})}
+		inboxLimiter = newRateLimiter(time.Minute, 20, 40)
+		t.Cleanup(func() {
+			inboundClient = origInbound
+			inboxLimiter = origLimiter
+		})
+
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://multi-a.example.com/u","object":{"type":"Note","content":"hi"}}`)
+		sum := sha256.Sum256(body)
+		cd := "sha-256=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
+		now := time.Now().Unix()
+
+		// 3 labels > maxRFCSignatureLabels (2)
+		req3 := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+		req3.Host = "sive.rs"
+		req3.Header.Set("Host", "sive.rs")
+		req3.Header.Set("Content-Digest", cd)
+		req3.Header.Set("Signature-Input", fmt.Sprintf(
+			`s1=("@method" "@authority" "@path" "content-digest");keyid="https://multi-a.example.com/u#k1";created=%d, `+
+				`s2=("@method" "@authority" "@path" "content-digest");keyid="https://multi-a.example.com/u#k2";created=%d, `+
+				`s3=("@method" "@authority" "@path" "content-digest");keyid="https://multi-a.example.com/u#k3";created=%d`,
+			now, now, now,
+		))
+		req3.Header.Set("Signature", `s1=:AAAA:, s2=:AAAA:, s3=:AAAA:`)
+		rec3 := httptest.NewRecorder()
+		mux.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusUnauthorized {
+			t.Fatalf("3-label Signature-Input status = %d, want 401", rec3.Code)
+		}
+
+		// 2 labels with different origins
+		reqDiff := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+		reqDiff.Host = "sive.rs"
+		reqDiff.Header.Set("Host", "sive.rs")
+		reqDiff.Header.Set("Content-Digest", cd)
+		reqDiff.Header.Set("Signature-Input", fmt.Sprintf(
+			`s1=("@method" "@authority" "@path" "content-digest");keyid="https://multi-a.example.com/u#k1";created=%d, `+
+				`s2=("@method" "@authority" "@path" "content-digest");keyid="https://multi-b.example.com/u#k2";created=%d`,
+			now, now,
+		))
+		reqDiff.Header.Set("Signature", `s1=:AAAA:, s2=:AAAA:`)
+		recDiff := httptest.NewRecorder()
+		mux.ServeHTTP(recDiff, reqDiff)
+		if recDiff.Code != http.StatusUnauthorized {
+			t.Fatalf("cross-origin 2-label Signature-Input status = %d, want 401", recDiff.Code)
+		}
+
+		if got := remoteHits.Load(); got != 0 {
+			t.Fatalf("remote server received %d fetches for rejected multi-label Signature-Input, want 0", got)
+		}
+	})
+
+	t.Run("caches verified remote public keys in bounded TTL LRU and never caches unverified keys", func(t *testing.T) {
+		var remoteHits atomic.Int32
+		actorURL := "https://cached.example.com/users/carol"
+		keyID := actorURL + "#main-key"
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			remoteHits.Add(1)
+			w.Header().Set("Content-Type", "application/activity+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context": []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"},
+				"type":     "Person",
+				"id":       actorURL,
+				"inbox":    actorURL + "/inbox",
+				"publicKey": map[string]any{
+					"id":           keyID,
+					"owner":        actorURL,
+					"publicKeyPem": pubPEM,
+				},
+			})
+		}))
+		defer srv.Close()
+
+		origInbound := inboundClient
+		origLimiter := inboxLimiter
+		origCache := remoteKeys
+		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+			"cached.example.com": srv,
+		})}
+		inboxLimiter = newRateLimiter(time.Minute, 20, 40)
+		remoteKeys = newRemoteKeyCache(2, time.Minute)
+		t.Cleanup(func() {
+			inboundClient = origInbound
+			inboxLimiter = origLimiter
+			remoteKeys = origCache
+		})
+
+		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + actorURL + `","object":{"type":"Note","content":"hi"}}`)
+
+		// Invalid signature must fail and NOT populate cache.
+		badReq := signDraft(keyID, body)
+		badReq.Header.Set("Signature", strings.Replace(badReq.Header.Get("Signature"), `signature="`, `signature="AAAA`, 1))
+		recBad := httptest.NewRecorder()
+		mux.ServeHTTP(recBad, badReq)
+		if recBad.Code != http.StatusUnauthorized {
+			t.Fatalf("bad signature status = %d, want 401", recBad.Code)
+		}
+		if _, ok := remoteKeys.get(keyID); ok {
+			t.Fatal("failed verification unexpectedly cached key")
+		}
+		if got := remoteHits.Load(); got != 1 {
+			t.Fatalf("hits after failed request = %d, want 1", got)
+		}
+
+		// Valid request fetches once and populates cache.
+		rec1 := httptest.NewRecorder()
+		mux.ServeHTTP(rec1, signDraft(keyID, body))
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("first valid request status = %d, want 200; body=%q", rec1.Code, rec1.Body.String())
+		}
+		if got := remoteHits.Load(); got != 2 {
+			t.Fatalf("hits after first valid request = %d, want 2", got)
+		}
+
+		// Second valid request hits cache -> 0 additional remote fetches.
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, signDraft(keyID, body))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("second valid request status = %d, want 200; body=%q", rec2.Code, rec2.Body.String())
+		}
+		if got := remoteHits.Load(); got != 2 {
+			t.Fatalf("hits after cached request = %d, want 2 (0 new fetches)", got)
+		}
+
+		// Verify LRU eviction at maxSize=2 and TTL expiration.
+		lru := newRemoteKeyCache(2, 50*time.Millisecond)
+		mkActor := func(id string) vocab.Actor {
+			return vocab.Actor{
+				ID:        vocab.IRI(id),
+				Type:      vocab.PersonType,
+				PublicKey: vocab.PublicKey{ID: vocab.IRI(id + "#k"), PublicKeyPem: pubPEM},
+			}
+		}
+		lru.put("https://a.example/u#k", mkActor("https://a.example/u"))
+		lru.put("https://b.example/u#k", mkActor("https://b.example/u"))
+		// Touch a so b becomes least-recently-used.
+		if _, ok := lru.get("https://a.example/u#k"); !ok {
+			t.Fatal("expected a in cache")
+		}
+		lru.put("https://c.example/u#k", mkActor("https://c.example/u"))
+		if _, ok := lru.get("https://b.example/u#k"); ok {
+			t.Fatal("expected b to be evicted by LRU")
+		}
+		if _, ok := lru.get("https://a.example/u#k"); !ok {
+			t.Fatal("expected a to remain in cache")
+		}
+		if _, ok := lru.get("https://c.example/u#k"); !ok {
+			t.Fatal("expected c to remain in cache")
+		}
+		time.Sleep(60 * time.Millisecond)
+		if _, ok := lru.get("https://c.example/u#k"); ok {
+			t.Fatal("expected c to expire after TTL")
+		}
+	})
 }
 
 const PGSETUP = `
