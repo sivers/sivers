@@ -18,7 +18,7 @@ insert into emails(id, person_id, category, created_at, created_by, opened_at, o
 values (4, 2, 'outbox', now(), 1, now(), 1, now(), 1, 'b@b.net', 'Recipent', 'outgoing only', e'Hi Reci-poo -\n\nTesting outbound not reply.\n\n--\nsigning off', '23456@sive.rs', null);
 
 
-select plan(18);
+select plan(20);
 
 select is(mailfrom, 'd@sive.rs', 'hardcoded'),
 	is(rcptto, 'b@b.net'),
@@ -53,4 +53,11 @@ select is(whatsmtp, 'grey', 'since reply to @sive.rs') from o.emailsmtp(2);
 
 -- outgoing initiated not a reply is always grey server
 select is(whatsmtp, 'grey', 'since not a reply') from o.emailsmtp(4);
+
+-- RFC 5322 special characters in ASCII display-name are RFC 2047 encoded
+insert into emails(id, person_id, category, created_at, created_by, opened_at, opened_by, closed_at, closed_by, their_email, their_name, subject, body, message_id, outgoing)
+values (5, 2, 'outbox', now(), 1, now(), 1, now(), 1, 'b@b.net', 'Smith, Bob', 'hello', 'body', '34567@sive.rs', null);
+select is((string_to_array(msg, e'\r\n'))[2], 'To: =?UTF-8?B?U21pdGgsIEJvYg==?= <b@b.net>', 'RFC 5322 specials in name encoded'),
+	is((string_to_array(msg, e'\r\n'))[3], 'Subject: hello')
+from o.emailsmtp(5);
 

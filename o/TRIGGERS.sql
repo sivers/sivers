@@ -54,6 +54,48 @@ create or replace trigger trig_utag_clean
 before insert or update of tag on utags
 for each row execute function o.trig_utag_clean();
 
+
+-- clean new_name and new_email in temps
+create function o.trig_temps_clean() returns trigger as $$
+begin
+	new.new_name = o.clean_name(new.new_name);
+	new.new_email = o.clean_email(new.new_email);
+	return new;
+end;
+$$ language plpgsql;
+create or replace trigger trig_temps_clean
+before insert or update of new_name, new_email on temps
+for each row execute function o.trig_temps_clean();
+
+
+-- clean header fields in emails
+create function o.trig_emails_clean() returns trigger as $$
+begin
+	new.their_email = o.clean_email(new.their_email);
+	new.their_name = o.clean_name(new.their_name);
+	new.subject = o.clean_subject(new.subject);
+	new.message_id = o.clean_msgid(new.message_id);
+	return new;
+end;
+$$ language plpgsql;
+create or replace trigger trig_emails_clean
+before insert or update of their_email, their_name, subject, message_id on emails
+for each row execute function o.trig_emails_clean();
+
+
+-- clean header fields in listpeople
+create function o.trig_listpeople_clean() returns trigger as $$
+begin
+	new.id = o.clean_msgid(new.id);
+	new.email = o.clean_email(new.email);
+	new.subject = o.clean_subject(new.subject);
+	return new;
+end;
+$$ language plpgsql;
+create or replace trigger trig_listpeople_clean
+before insert or update of id, email, subject on listpeople
+for each row execute function o.trig_listpeople_clean();
+
 ---------------
 ------ BLOG/ME:
 ---------------

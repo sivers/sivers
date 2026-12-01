@@ -32,7 +32,7 @@ begin
 	mailfrom = 'd@sive.rs';
 	rcptto = r.their_email;
 	msg = e'From: Derek Sivers <d@sive.rs>\r\nTo: ';
-	if r.their_name ~ '[^\u0000-\u007f]' then -- if non-ASCII characters...
+	if r.their_name ~ '[^\u0020-\u007e]|[()<>@,;:\\".\[\]]' then -- if non-ASCII or RFC 5322 special characters...
 		msg = msg || '=?UTF-8?B?' || -- ... convert name to RFC 2047 encoded-word syntax
 		replace(encode(convert_to(r.their_name, 'UTF8'), 'base64'), e'\n', '')
 		|| '?=';
@@ -40,7 +40,7 @@ begin
 		msg = msg || r.their_name;
 	end if;
 	msg = msg || ' <' || r.their_email || e'>\r\n';
-	if r.subject ~ '[^\u0000-\u007f]' then -- if non-ASCII characters...
+	if r.subject ~ '[^\u0020-\u007e]' then -- if non-ASCII characters...
 		msg = msg || 'Subject: =?UTF-8?B?' || -- ... subject to RFC 2047 encoded-word
 		replace(encode(convert_to(r.subject, 'UTF8'), 'base64'), e'\n', '')
 		|| e'?=\r\n';

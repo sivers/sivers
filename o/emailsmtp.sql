@@ -57,8 +57,8 @@ begin
 	-- build the message, which starts with the headers
 	msg = e'From: Derek Sivers <d@sive.rs>\r\nTo: ';
 
-	-- Their name has non-ASCII characters? Convert to RFC 2047 encoded-word syntax
-	if r.their_name ~ '[^\u0000-\u007f]' then
+	-- Their name has non-ASCII or RFC 5322 special characters? Convert to RFC 2047 encoded-word syntax
+	if r.their_name ~ '[^\u0020-\u007e]|[()<>@,;:\\".\[\]]' then
 		msg = msg || '=?UTF-8?B?' ||
 		replace(encode(convert_to(r.their_name, 'UTF8'), 'base64'), e'\n', '')
 		|| '?=';
@@ -68,7 +68,7 @@ begin
 	msg = msg || ' <' || r.their_email || e'>\r\n';
 
 	-- Subject has non-ASCII characters? Convert to RFC 2047 encoded-word syntax
-	if r.subject ~ '[^\u0000-\u007f]' then
+	if r.subject ~ '[^\u0020-\u007e]' then
 		msg = msg || 'Subject: =?UTF-8?B?' ||
 		replace(encode(convert_to(r.subject, 'UTF8'), 'base64'), e'\n', '')
 		|| e'?=\r\n';
