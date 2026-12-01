@@ -1,12 +1,15 @@
--- using person_id
+-- using person_id - but admins not allowed
 create function o.temp_add(_personid integer)
 returns table(person_id integer, name text, email text, temp char(16)) as $$
 	with pq as (
 		select people.id, people.name, o.email_for(people.id) as email
 		from people
-		where id = $1
+		left join admins on people.id = admins.person_id
+		where people.id = $1
+		and admins.person_id is null
 	), tq as (
-		insert into temps (person_id) values ($1)
+		insert into temps (person_id)
+		select id from pq
 		-- if person already in temps, temp code is extended, not changed
 		on conflict on constraint temps_person_id_key do
 			update set expires = now() + interval '1 month'
