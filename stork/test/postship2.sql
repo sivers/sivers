@@ -31,7 +31,7 @@ insert into lineitems (id, invoice_id, item_id) values (102, 125, 11);
 
 insert into templates (code, template) values ('stork-wrap', '<html>{{{core}}}</html>');
 insert into templates (code, template) values ('stork-postship2', '{{#shipments}}
-{{invoice_id}}={{{shipinfo}}}
+{{invoice_id}}={{shipinfo}}
 {{/shipments}}');
 
 select plan(10);
