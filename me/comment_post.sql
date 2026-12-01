@@ -40,7 +40,7 @@ begin
 			return;
 		else -- not a dupe! finally OK TO POST
 			-- log
-			update ats set used = now() where email = email;
+			update ats set used = now() where email = _email;
 			perform o.iplog(pid, ($1->>'ip')::inet);
 
 			-- "greeting" = usually their first name
