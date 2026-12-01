@@ -1,9 +1,15 @@
+-- keep only RFC 3986 valid ASCII URL characters (strips whitespace, controls,
+-- bidi overrides, non-ASCII, quotes, angle brackets, braces, etc.)
 create function o.clean_url(_url text, out url text) as $$
 begin
-	-- remove all whitespace
-	url = regexp_replace($1, '\s', '', 'g');
-	-- add https:// if no http
-	if url !~ '^https?://' then
+	-- remove all characters not valid in a URL (RFC 3986)
+	url = regexp_replace($1, '[^A-Za-z0-9._~:/?#\[\]@!$&''()*+,;=%-]', '', 'g');
+	-- lowercase http:// or https:// scheme, or add https:// if missing
+	if url ~* '^http://' then
+		url = 'http://' || substr(url, 8);
+	elsif url ~* '^https://' then
+		url = 'https://' || substr(url, 9);
+	else
 		url = 'https://' || url;
 	end if;
 	-- strip trailing "." often found in email body

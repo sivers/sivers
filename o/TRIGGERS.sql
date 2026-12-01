@@ -43,6 +43,18 @@ before insert or update of url on urls
 for each row execute function o.trig_url_clean();
 
 
+-- clean URLs in now_pages.long
+create function o.trig_now_pages_clean() returns trigger as $$
+begin
+	new.long = o.clean_url(new.long);
+	return new;
+end;
+$$ language plpgsql;
+create or replace trigger trig_now_pages_clean
+before insert or update of long on now_pages
+for each row execute function o.trig_now_pages_clean();
+
+
 -- clean tags in utags.tag
 create function o.trig_utag_clean() returns trigger as $$
 begin

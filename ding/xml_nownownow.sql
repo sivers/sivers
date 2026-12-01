@@ -13,7 +13,7 @@ create function ding.xml_nownownow(out xml text) as $$
 			o.rfc3339(now_pages.updated_at) as updated,
 			now_pages.long as link,
 			now_pages.short as summary,
-			('<p><a href="' || now_pages.long || '">' || now_pages.short || '</a></p>') as content
+			('<p><a href="' || o.escape_html(now_pages.long) || '">' || o.escape_html(now_pages.short) || '</a></p>') as content
 			from now_pages
 			join people on now_pages.person_id = people.id
 			join countries on people.country = countries.code

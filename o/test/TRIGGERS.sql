@@ -1,4 +1,4 @@
-select plan(26);
+select plan(32);
 
 insert into people (id, name) values (1, e' \r \n \t  Clean  \n  Me \r \t');
 select is(name, 'Clean Me', 'trig_name_clean insert') from people where id = 1;
@@ -17,6 +17,26 @@ select is(url, 'https://aa.com', 'trig_url_clean insert') from urls where person
 
 update urls set url = e' \r \n aa.net \t' where person_id = 1; 
 select is(url, 'https://aa.net', 'trig_url_clean update') from urls where person_id = 1;
+
+insert into now_pages (id, person_id, long) values (1, 1, e' <https://www.aa.com/now"\u200b\u202e>\r\n ');
+select is(long, 'https://www.aa.com/now', 'trig_now_pages_clean insert long'),
+	is(short, 'aa.com/now', 'trig_now_pages_clean insert short')
+from now_pages where id = 1;
+
+update now_pages set long = e'HTTPS://www.bb.net/now\x07\u00a0<script>' where id = 1;
+select is(long, 'https://www.bb.net/nowscript', 'trig_now_pages_clean update long'),
+	is(short, 'bb.net/nowscript', 'trig_now_pages_clean update short')
+from now_pages where id = 1;
+
+select throws_ok(
+	$$insert into now_pages (id, person_id, long) values (2, 1, 'javascript:alert(1.2)')$$,
+	'23514', null, 'now_pages.long rejects invalid host'
+);
+
+select throws_ok(
+	$$update now_pages set short = 'bb.net/<script>' where id = 1$$,
+	'23514', null, 'now_pages.short rejects bad chars'
+);
 
 insert into utags (person_id, tag) values (1, e'\r\n\t " A@B.CoM " \t\r\n'); 
 select is(tag, 'abcom', 'trig_utag_clean insert') from utags where person_id = 1;
