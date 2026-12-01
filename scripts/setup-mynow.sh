@@ -8,6 +8,7 @@ useradd -L daemon -c "mynow daemon" -d /var/empty -g =uid -s /sbin/nologin _myno
 touch /var/log/mynow.log
 chown root:wheel /var/log/mynow.log
 chmod 0640 /var/log/mynow.log
+rcctl restart syslogd
 # unique to mynow:
 chmod o+x /var/www /var/www/html /var/www/html/nownownow.com
 mkdir -p /var/www/html/nownownow.com/m

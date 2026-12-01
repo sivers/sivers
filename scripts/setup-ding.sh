@@ -8,6 +8,7 @@ useradd -L daemon -c "ding daemon" -d /var/empty -g =uid -s /sbin/nologin _ding
 touch /var/log/ding.log
 chown root:wheel /var/log/ding.log
 chmod 0640 /var/log/ding.log
+rcctl restart syslogd
 # unique to ding:
 chown root:_ding /etc/ssl/fed_private.pem
 chmod 0440 /etc/ssl/fed_private.pem
