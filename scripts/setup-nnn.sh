@@ -9,4 +9,4 @@ touch /var/log/nnn.log
 chown root:wheel /var/log/nnn.log
 chmod 0640 /var/log/nnn.log
 rcctl restart syslogd
-# unique to nnn? none!
+
