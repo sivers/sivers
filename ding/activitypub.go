@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -42,6 +43,12 @@ type apClient struct {
 
 type actorVerifier interface {
 	Verify(*http.Request) (vocab.Actor, error)
+}
+
+type actorVerifierFunc func(*http.Request) (vocab.Actor, error)
+
+func (f actorVerifierFunc) Verify(r *http.Request) (vocab.Actor, error) {
+	return f(r)
 }
 
 var (
@@ -83,7 +90,11 @@ func InitActivityPub() error {
 	}
 
 	inboundClient = &apClient{hc: &http.Client{Timeout: 10 * time.Second}}
-	inboundVerifier = auth.HTTPSignature(auth.WithClient(inboundClient))
+	// Create a fresh verifier per request because go-ap/auth's RFC 9421 verifier
+	// stores the resolved actor on a mutable field of its key loader.
+	inboundVerifier = actorVerifierFunc(func(r *http.Request) (vocab.Actor, error) {
+		return auth.HTTPSignature(auth.WithClient(inboundClient)).Verify(r)
+	})
 
 	return nil
 }
@@ -289,6 +300,18 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	actorURL := remoteActor.ID.String()
 
+	keyIDs := extractSignatureKeyIDs(r)
+	if len(keyIDs) == 0 {
+		http.Error(w, "inbox signature verification failed", 401)
+		return
+	}
+	for _, keyID := range keyIDs {
+		if !sameOrigin(keyID, actorURL) {
+			http.Error(w, "inbox signature key origin mismatch", 401)
+			return
+		}
+	}
+
 	it, err := vocab.UnmarshalJSON(body)
 	if err != nil {
 		http.Error(w, "bad json", 400)
@@ -301,6 +324,11 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); err != nil || act == nil {
 		http.Error(w, "not an activity", 400)
+		return
+	}
+
+	if !itemRefEquals(act.Actor, actorURL) {
+		http.Error(w, "activity actor mismatch", 403)
 		return
 	}
 
@@ -637,12 +665,77 @@ func mentionsMe(note *vocab.Object) bool {
 		return true
 	}
 
-	for _, it := range note.Tag {
-		if itemRefEquals(it, me) {
-			return true
+	var found bool
+	if err := vocab.OnItemCollection(note.Tag, func(col *vocab.ItemCollection) error {
+		found = checkColl(*col)
+		return nil
+	}); err == nil {
+		return found
+	}
+	return itemRefEquals(note.Tag, me)
+}
+
+var rfcKeyIDRe = regexp.MustCompile(`;\s*keyid="([^"]+)"`)
+
+func extractSignatureKeyIDs(r *http.Request) []string {
+	if r.Header.Get("Signature-Input") != "" {
+		var ids []string
+		for _, v := range r.Header.Values("Signature-Input") {
+			for _, m := range rfcKeyIDRe.FindAllStringSubmatch(v, -1) {
+				ids = append(ids, m[1])
+			}
+		}
+		return ids
+	}
+
+	raw := r.Header.Get("Signature")
+	if raw == "" {
+		authHdr := r.Header.Get("Authorization")
+		if len(authHdr) > len("Signature ") && strings.EqualFold(authHdr[:len("Signature ")], "Signature ") {
+			raw = authHdr[len("Signature "):]
 		}
 	}
-	return false
+	if raw == "" {
+		return nil
+	}
+	var ids []string
+	for part := range strings.SplitSeq(raw, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "keyId") {
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			if v != "" {
+				ids = append(ids, v)
+			}
+		}
+	}
+	return ids
+}
+
+func sameOrigin(a, b string) bool {
+	ua, err := url.Parse(a)
+	if err != nil || ua.Scheme == "" || ua.Host == "" {
+		return false
+	}
+	ub, err := url.Parse(b)
+	if err != nil || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) || !strings.EqualFold(ua.Hostname(), ub.Hostname()) {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			return "443"
+		case "http":
+			return "80"
+		}
+		return ""
+	}
+	return port(ua) == port(ub)
 }
 
 // matchPostID extracts a tweet ID from an exact https://sive.rs/d/posts/{id} URL.

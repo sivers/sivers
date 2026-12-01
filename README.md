@@ -112,6 +112,15 @@ OpenBSD server setup
 ============
 Run scripts/setup-\*.sh
 
+and occasional maintenance of Go, updating to newest version:
+
+```
+go mod edit -go=1.27.1
+go get -u -t ./...
+go mod tidy
+go test ./...
+```
+
 
 questions? comments?
 ============
