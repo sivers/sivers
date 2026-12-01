@@ -82,5 +82,5 @@ func main() {
 	})
 
 	log.Println("peep @ :2222")
-	log.Fatal(http.ListenAndServe(":2222", xx.AuthExcept(mux, "/login")))
+	log.Fatal(http.ListenAndServe("127.0.0.1:2222", xx.AuthExcept(mux, "/login")))
 }

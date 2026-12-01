@@ -157,7 +157,7 @@ func main() {
 	if err := xx.PledgePromises("stdio inet unix"); err != nil {
 		log.Fatalf("pledge: %v", err)
 	}
-	log.Fatal(http.ListenAndServe(":2209", storeFirst(mux)))
+	log.Fatal(http.ListenAndServe("127.0.0.1:2209", storeFirst(mux)))
 }
 
 ////////////////store INTERCEPT

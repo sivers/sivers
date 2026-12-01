@@ -219,5 +219,5 @@ func main() {
 	if err := xx.PledgePromises("stdio inet dns unix rpath wpath cpath"); err != nil {
 		log.Fatalf("pledge: %v", err)
 	}
-	log.Fatal(http.ListenAndServe(":2206", xx.AuthExcept(mux, "/f", "/e", "/z")))
+	log.Fatal(http.ListenAndServe("127.0.0.1:2206", xx.AuthExcept(mux, "/f", "/e", "/z")))
 }

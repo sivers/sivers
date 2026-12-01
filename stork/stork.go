@@ -118,7 +118,7 @@ func main() {
 	if err := xx.PledgePromises("stdio inet unix"); err != nil {
 		log.Fatalf("pledge: %v", err)
 	}
-	log.Fatal(http.ListenAndServe(":2208", storkAuth(mux)))
+	log.Fatal(http.ListenAndServe("127.0.0.1:2208", storkAuth(mux)))
 }
 
 // Different approach to auth than usual, because doesn't matter who is logged in as long as it's an approved admin.
