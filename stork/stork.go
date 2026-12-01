@@ -109,6 +109,15 @@ func main() {
 	})
 
 	log.Println("stork @ :2208")
+	if err := xx.Unveil("/tmp/.s.PGSQL.5432", "rw"); err != nil {
+		log.Fatalf("unveil: %v", err)
+	}
+	if err := xx.UnveilBlock(); err != nil {
+		log.Fatalf("unveil block: %v", err)
+	}
+	if err := xx.PledgePromises("stdio inet unix"); err != nil {
+		log.Fatalf("pledge: %v", err)
+	}
 	log.Fatal(http.ListenAndServe(":2208", storkAuth(mux)))
 }
 

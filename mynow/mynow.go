@@ -202,5 +202,22 @@ func main() {
 	})
 
 	log.Println("MyNow @ :2206")
+	for _, u := range [][2]string{
+		{"/tmp/.s.PGSQL.5432", "rw"},
+		{WEBPDIR, "wc"},
+		{"/etc/resolv.conf", "r"},
+		{"/etc/hosts", "r"},
+		{"/etc/ssl/cert.pem", "r"},
+	} {
+		if err := xx.Unveil(u[0], u[1]); err != nil {
+			log.Fatalf("unveil %s: %v", u[0], err)
+		}
+	}
+	if err := xx.UnveilBlock(); err != nil {
+		log.Fatalf("unveil block: %v", err)
+	}
+	if err := xx.PledgePromises("stdio inet dns unix rpath wpath cpath"); err != nil {
+		log.Fatalf("pledge: %v", err)
+	}
 	log.Fatal(http.ListenAndServe(":2206", xx.AuthExcept(mux, "/f", "/e", "/z")))
 }

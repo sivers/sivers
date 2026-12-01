@@ -32,6 +32,30 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// fed_private.pem is already loaded above so leave it unveiled-away.
+	for _, u := range [][2]string{
+		{"/var/telegram", "rwc"},
+		{"/tmp/.s.PGSQL.5432", "rw"},
+		{"/var/www/code/b/public/sive.rs", "r"},
+		{"/var/www/html/sive.rs", "rwc"},
+		{"/var/www/html/nownownow.com/feed.xml", "wc"},
+		{"/etc/resolv.conf", "r"},
+		{"/etc/hosts", "r"},
+		{"/etc/ssl/cert.pem", "r"},
+		{"/etc/localtime", "r"},
+	} {
+		if err := xx.Unveil(u[0], u[1]); err != nil {
+			log.Fatalf("unveil %s: %v", u[0], err)
+		}
+	}
+	if err := xx.UnveilBlock(); err != nil {
+		log.Fatalf("unveil block: %v", err)
+	}
+	// fattr/flock for TDLib SQLite
+	if err := xx.PledgePromises("stdio inet dns unix rpath wpath cpath fattr flock"); err != nil {
+		log.Fatalf("pledge: %v", err)
+	}
+
 	stop := make(chan struct{})
 	listenerDone := make(chan struct{})
 	go func() {

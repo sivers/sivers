@@ -2,21 +2,39 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sive.rs/sivers/internal/xx"
 	"strings"
 )
 
+// recursively copy files from src into dst, overwriting existing files.
+func copyDir(src, dst string) error {
+	fsys := os.DirFS(src)
+	return fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, path)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0644)
+	})
+}
+
 // write sive.rs static site
 func siversite() error {
-	const out = "/var/www/html/sive.rs/"
 	const files = "/var/www/code/b/public/sive.rs/"
-	cmd := exec.Command("rsync", "-rlt", files, out)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("rsync: %w", err)
+	const out = "/var/www/html/sive.rs/"
+	if err := copyDir(files, out); err != nil {
+		return fmt.Errorf("copyDir: %w", err)
 	}
 
 	// hack to add link rel canonical to header at the moment of file-writing:

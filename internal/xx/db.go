@@ -10,8 +10,8 @@ import (
 
 var DB *sql.DB
 
-const DSN = "host=/tmp user=sivers dbname=sivers sslmode=disable"
-const TestDSN = "host=/tmp user=sivers dbname=siverstest sslmode=disable"
+const DSN = "host=/tmp user=sivers dbname=sivers sslmode=disable password=unused"
+const TestDSN = "host=/tmp user=sivers dbname=siverstest sslmode=disable password=unused"
 
 func InitDB(useLiveDB bool) error {
 	var err error

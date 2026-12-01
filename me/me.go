@@ -142,12 +142,21 @@ func main() {
 ////////////////store START
 
 	mux.HandleFunc("GET /store", func(w http.ResponseWriter, r *http.Request) {
-		xx.WebDB(w, r, "store.home", xx.Cookie(r, "country"), xx.Cookie(r, "currency"), xx.Cookie(r, "cart"))
+		xx.WebDB(w, r, "st0re.home", xx.Cookie(r, "country"), xx.Cookie(r, "currency"), xx.Cookie(r, "cart"))
 	})
 
 ////////////////store END
 
 	log.Println("sive.rs @ :2209")
+	if err := xx.Unveil("/tmp/.s.PGSQL.5432", "rw"); err != nil {
+		log.Fatalf("unveil: %v", err)
+	}
+	if err := xx.UnveilBlock(); err != nil {
+		log.Fatalf("unveil block: %v", err)
+	}
+	if err := xx.PledgePromises("stdio inet unix"); err != nil {
+		log.Fatalf("pledge: %v", err)
+	}
 	log.Fatal(http.ListenAndServe(":2209", storeFirst(mux)))
 }
 
@@ -160,7 +169,7 @@ func storeFirst(next http.Handler) http.Handler {
 		}
 		var head sql.NullString
 		err := xx.DB.QueryRowContext(r.Context(),
-			"select head from store.valid8($1, $2, $3, $4)",
+			"select head from st0re.valid8($1, $2, $3, $4)",
 			xx.Cookie(r, "country"),
 			xx.Cookie(r, "currency"),
 			xx.Cookie(r, "cart"),

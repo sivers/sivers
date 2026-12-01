@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sive.rs/sivers/internal/xx"
 	"strings"
 	"testing"
@@ -91,6 +92,43 @@ func TestActivityPubHTML(t *testing.T) {
 	}
 	if rec.Body.String() != string(want) {
 		t.Error("response does not match the static /d file")
+	}
+}
+
+func TestCopyDir(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(src, "code"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	f1 := filepath.Join(src, "robots.txt")
+	f2 := filepath.Join(src, "code", "a.sql")
+	if err := os.WriteFile(f1, []byte("User-agent: *\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte("select 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := copyDir(src, dst); err != nil {
+		t.Fatalf("first copyDir: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "code", "a.sql"))
+	if err != nil || string(got) != "select 1;\n" {
+		t.Fatalf("nested file = %q, err = %v", got, err)
+	}
+
+	// update a file and re-run copyDir over existing dst
+	if err := os.WriteFile(f1, []byte("User-agent: *\nDisallow:\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyDir(src, dst); err != nil {
+		t.Fatalf("second copyDir: %v", err)
+	}
+	got, err = os.ReadFile(filepath.Join(dst, "robots.txt"))
+	if err != nil || string(got) != "User-agent: *\nDisallow:\n" {
+		t.Fatalf("updated file = %q, err = %v", got, err)
 	}
 }
 
