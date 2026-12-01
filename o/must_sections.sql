@@ -7,9 +7,11 @@ declare
 	key text;
 	opener char(1) = case when inverted then '^' else '#' end;
 	open_tag text;
+	open_hash text;
+	open_caret text;
 	close_tag text;
 	open_pos int;
-	search_from int;
+	search_from int = 1;
 	text_before_opener text;
 	text_after_closer text;
 	section_content text;
@@ -19,6 +21,8 @@ declare
 	cursor_position int;         -- current search position within 'after' text
 	matching_close_position int; -- final position of the matching closer tag
 	remaining_text text;         -- substring currently searching
+	p_hash int;
+	p_caret int;
 	next_open_offset int;        -- distance to next opening tag in remaining_text
 	next_close_offset int;       -- distance to next closing tag in remaining_text
 
@@ -34,19 +38,26 @@ declare
 	rendered text;
 	this1 jsonb;
 begin
-	loop	-- walking from left
-		-- find leftmost opener of this kind and capture its key
-		select m[1] into key from regexp_match(txt, format('\{\{\%s([a-z0-9_.-]+)\}\}', opener)) as m;
+	if txt is null then
+		return null;
+	end if;
+
+	loop	-- walking from left, never re-scanning already-rendered output
+		-- find leftmost opener of this kind at or after search_from and capture its key
+		select m[1] into key from regexp_match(substr(txt, search_from), format('\{\{\%s([a-z0-9_.-]+)\}\}', opener)) as m;
 		exit when key is null;
-		open_tag  = '{{' || opener || key || '}}';
-		close_tag = '{{/' || key || '}}';
-		open_pos = strpos(txt, open_tag);
+		open_tag   = '{{' || opener || key || '}}';
+		open_hash  = '{{#' || key || '}}';
+		open_caret = '{{^' || key || '}}';
+		close_tag  = '{{/' || key || '}}';
+		open_pos = strpos(substr(txt, search_from), open_tag);
 		if open_pos = 0 then
 			exit;
 		end if;
+		open_pos = search_from + open_pos - 1;
 		text_after_closer = substr(txt, open_pos + length(open_tag));
 
-		-- find matching closer, minding nested same-key/same-kind sections.
+		-- find matching closer, minding nested same-key sections.
 		-- nesting level counter: start at 1 for the opener already found,
 		-- increment when another opener found, decrement when closer found.
 		-- nesting level reaches 0? found the matching closer.
@@ -58,17 +69,23 @@ begin
 			remaining_text = substr(text_after_closer, cursor_position);
 			
 			-- find next opening and closing tags in remaining text
-			next_open_offset  = strpos(remaining_text, open_tag);
+			p_hash  = strpos(remaining_text, open_hash);
+			p_caret = strpos(remaining_text, open_caret);
+			if p_hash > 0 and p_caret > 0 then
+				next_open_offset = least(p_hash, p_caret);
+			else
+				next_open_offset = greatest(p_hash, p_caret);
+			end if;
 			next_close_offset = strpos(remaining_text, close_tag);
 
-			-- neither tag found? unmatched opener!
-			if next_open_offset = 0 and next_close_offset = 0 then
+			-- no closing tag found? unmatched opener!
+			if next_close_offset = 0 then
 				matching_close_position = 0;
 				exit;
 			end if;
 
 			-- check which tag comes first (or if only one exists)
-			if next_open_offset > 0 and (next_close_offset = 0 or next_open_offset < next_close_offset) then
+			if next_open_offset > 0 and next_open_offset < next_close_offset then
 				-- found an opening tag first - this is a nested section with the same key
 				-- increment nesting level and move cursor past this opening tag
 				nesting_level = nesting_level + 1;
@@ -88,9 +105,10 @@ begin
 			end if;
 		end loop;
 
-		-- unmatched opener? quit
+		-- unmatched opener? skip past it and keep searching
 		if matching_close_position = 0 then
-			exit;
+			search_from = open_pos + length(open_tag);
+			continue;
 		end if;
 
 		-- text before opener, between tags, and after closer - for later rendering or skipping
@@ -159,6 +177,7 @@ begin
 			
 			-- reassemble template: text before section + rendered content + text after section
 			txt = text_before_opener || rendered || text_after_closer;
+			search_from = length(text_before_opener) + length(rendered) + 1;
 		else
 			-- no render. omit section but preserve standalone whitespace trimming
 			if opener_is_standalone then
@@ -168,6 +187,7 @@ begin
 				text_after_closer = regexp_replace(text_after_closer, '^[ \t]*(\r?\n)?', '');
 			end if;
 			txt = text_before_opener || text_after_closer;
+			search_from = length(text_before_opener) + 1;
 		end if;
 	end loop;
 	return txt;

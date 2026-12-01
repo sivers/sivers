@@ -6,7 +6,7 @@ insert into templates(code, template) values ('unescaped', '{{{somejs}}}');
 insert into templates(code, template) values ('novarwrap', '<html>{{{core}}}</html>');
 insert into templates(code, template) values ('novarbody', '<body>ok</body>');
 
-select plan(9);
+select plan(12);
 
 select is('<h1>Derek</h1>',
 	o.template('body',
@@ -44,4 +44,19 @@ select is('<body>ok</body>',
 
 select is('<html><body>ok</body></html>', 
 	o.template('novarwrap', 'novarbody', null), 'wrap null OK as JSONB');
+
+select is('<html><head><title>TEST</title></head><body><h1>&#123;&#123;core&#125;&#125; &#123;&#123;pagetitle&#125;&#125; &#123;&#123;^x&#125;&#125;NO&#123;&#123;/x&#125;&#125;</h1></body></html>',
+	o.template('wrap', 'body',
+		'{"pagetitle":"TEST","person":{"name":"{{core}} {{pagetitle}} {{^x}}NO{{/x}}"}}'::jsonb),
+	'escaped user data in core not re-interpolated by wrap');
+
+select is('<html><head><title>TEST</title></head><body>{{core}}{{core}} {{{core}}} {{pagetitle}} {{^x}}NO{{/x}}</body></html>',
+	o.template('wrap', 'unescaped',
+		'{"pagetitle":"TEST","somejs":"{{core}}{{core}} {{{core}}} {{pagetitle}} {{^x}}NO{{/x}}"}'::jsonb),
+	'unescaped core output not re-interpolated or amplified by wrap');
+
+select is('<html><head><title>&#123;&#123;&#123;core&#125;&#125;&#125;</title></head><body><h1>Derek</h1></body></html>',
+	o.template('wrap', 'body',
+		'{"pagetitle":"{{{core}}}","person":{"name":"Derek"}}'::jsonb),
+	'pagetitle containing {{{core}}} is escaped and not expanded');
 

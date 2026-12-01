@@ -1,4 +1,4 @@
-select plan(56);
+select plan(66);
 
 select is(o.must_template('{{#person}}{{name}}{{/person}}', '[{"person":{"name":"Derek"}}]'::jsonb), 'Derek');
 select is(o.must_template('{{#person}}{{name}}{{/person}}', '{"person":{"name":"Derek"}}'::jsonb), 'Derek');
@@ -381,4 +381,56 @@ YES main
 {{/urls}}', '{"urls": [{"id":1, "main":true},{"id":2, "main":false}]}'::jsonb),
 	e'id 1\nYES main\nid 2\nnot main\n',
 	'lists with boolean objects');
+
+-- Template injection & DoS regression tests
+
+select is(
+	o.must_template('{{x}}', '{"x":"{{y}}"}'::jsonb),
+	'&#123;&#123;y&#125;&#125;',
+	'escaped interpolation escapes curly braces');
+
+select is(
+	o.must_template('{{#items}}{{x}}{{/items}}', '{"items":[{"x":"{{#items}}{{x}}{{/items}}"}]}'::jsonb),
+	'&#123;&#123;#items&#125;&#125;&#123;&#123;x&#125;&#125;&#123;&#123;/items&#125;&#125;',
+	'section with self-referential escaped data does not loop or re-parse');
+
+select is(
+	o.must_template('{{#items}}{{{x}}}{{/items}}', '{"items":[{"x":"{{#items}}{{{x}}}{{/items}}"}]}'::jsonb),
+	'{{#items}}{{{x}}}{{/items}}',
+	'section with self-referential unescaped data does not loop or re-parse');
+
+select is(
+	o.must_template('{{#items}}{{{x}}}{{/items}}', '{"items":[{"x":"{{^z}}{{#items}}{{{x}}}{{/items}}{{/z}}"}]}'::jsonb),
+	'{{^z}}{{#items}}{{{x}}}{{/items}}{{/z}}',
+	'section output cannot trigger inverted section infinite loop');
+
+select is(
+	o.must_template('{{#items}}{{{x}}}{{/items}}', '{"items":[{"x":"{{secret}} {{{secret}}}"}],"secret":"LEAK"}'::jsonb),
+	'{{secret}} {{{secret}}}',
+	'section output is not re-scanned for variable tags');
+
+select is(
+	o.must_template('{{^missing}}{{{x}}}{{/missing}}', '{"x":"{{#b}}NO{{/b}} {{{secret}}}","b":true,"secret":"LEAK"}'::jsonb),
+	'{{#b}}NO{{/b}} {{{secret}}}',
+	'inverted section output is not re-scanned for sections or variables');
+
+select is(
+	o.must_template('{{{a}}} {{b}}', '{"a":"{{b}} {{{b}}}","b":"SECRET"}'::jsonb),
+	'{{b}} {{{b}}} SECRET',
+	'unescaped variable output is not re-scanned by later variable tags');
+
+select is(
+	o.must_template('{{a}} {{b}}', '{"a":"{{b}}","b":"SECRET"}'::jsonb),
+	'&#123;&#123;b&#125;&#125; SECRET',
+	'escaped variable output is not re-scanned by later variable tags');
+
+select is(
+	o.must_template('{{#a}}{{^a}}no{{/a}}yes{{/a}}', '{"a":true}'::jsonb),
+	'yes',
+	'mixed nested same-key normal and inverted sections pair properly');
+
+select is(
+	o.must_template('{{#unclosed}} {{name}}', '{"name":"ok"}'::jsonb),
+	'{{#unclosed}} ok',
+	'unmatched section opener emitted literally without breaking later tags');
 
