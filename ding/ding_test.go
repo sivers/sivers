@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -9,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	rfcsig "github.com/dadrus/httpsig"
 	vocab "github.com/go-ap/activitypub"
 	"github.com/go-ap/httpsig"
 	"sive.rs/sivers/internal/xx"
@@ -148,24 +152,93 @@ func TestActivityPubInboxAuth(t *testing.T) {
 		_, _ = xx.DB.Exec("delete from followers where id = 3")
 	})
 
-	signReq := func(keyID string, priv *rsa.PrivateKey, body []byte) *http.Request {
-		req := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+	signReqOpts := func(keyID string, priv *rsa.PrivateKey, host string, date time.Time, signedHdrs []string, body []byte) *http.Request {
+		req := httptest.NewRequest("POST", "https://"+host+"/d/inbox", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/activity+json")
 		sum := sha256.Sum256(body)
 		req.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(sum[:]))
-		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
-		req.Host = "sive.rs"
-		req.Header.Set("Host", "sive.rs")
-		signer := httpsig.NewSigner(keyID, priv, httpsig.RSASHA256, []string{"(request-target)", "host", "date", "digest"})
+		req.Header.Set("Date", date.UTC().Format(http.TimeFormat))
+		req.Host = host
+		req.Header.Set("Host", host)
+		signer := httpsig.NewSigner(keyID, priv, httpsig.RSASHA256, signedHdrs)
 		if err := signer.Sign(req); err != nil {
 			t.Fatal(err)
 		}
 		return req
 	}
+	signReq := func(keyID string, priv *rsa.PrivateKey, body []byte) *http.Request {
+		return signReqOpts(keyID, priv, "sive.rs", time.Now(), []string{"(request-target)", "host", "date", "digest"}, body)
+	}
+
+	signRFCNoCreated := func(body []byte, createdParam string) *http.Request {
+		req := httptest.NewRequest("POST", "https://sive.rs/d/inbox", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/activity+json")
+		req.Host = "sive.rs"
+		req.Header.Set("Host", "sive.rs")
+		sum := sha256.Sum256(body)
+		cd := "sha-256=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
+		req.Header.Set("Content-Digest", cd)
+		sigParams := `("@method" "@authority" "@path" "content-digest");keyid="` + victimActorURL + `#main-key"` + createdParam
+		base := fmt.Sprintf("\"@method\": POST\n\"@authority\": sive.rs\n\"@path\": /d/inbox\n\"content-digest\": %s\n\"@signature-params\": %s", cd, sigParams)
+		digest := sha256.Sum256([]byte(base))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, victimKey, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Signature-Input", "sig="+sigParams)
+		req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(sig)+":")
+		return req
+	}
+
+	signRFCReq := func(t *testing.T, targetURL string, host string, body []byte, components []string, opts ...rfcsig.SignerOption) *http.Request {
+		t.Helper()
+		req := httptest.NewRequest("POST", targetURL, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/activity+json")
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		req.Host = host
+		req.Header.Set("Host", host)
+
+		quoted := make([]string, len(components))
+		for i, c := range components {
+			quoted[i] = `"` + c + `"`
+		}
+		allOpts := []rfcsig.SignerOption{
+			rfcsig.WithKeyID(victimActorURL + "#main-key"),
+			rfcsig.WithComponents(quoted...),
+			rfcsig.WithContentDigestAlgorithm(rfcsig.Sha256),
+		}
+		allOpts = append(allOpts, opts...)
+		signer, err := rfcsig.NewSigner(rfcsig.Key{
+			Algorithm: rfcsig.RsaPkcs1v15Sha256,
+			Material:  victimKey,
+		}, allOpts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdrs, err := signer.Sign(rfcsig.MessageFromRequest(req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = hdrs
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		return req
+	}
 
 	undoBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Undo","id":"` + victimActorURL + `/undo/1","actor":"` + victimActorURL + `","object":{"type":"Follow","actor":"` + victimActorURL + `","object":"https://sive.rs/d"}}`)
+	otherBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + victimActorURL + `/create/1","actor":"` + victimActorURL + `","object":{"type":"Note","content":"hi"}}`)
 
 	mux := router()
+
+	assertFollowerPresent := func(t *testing.T) {
+		t.Helper()
+		var count int
+		if err := xx.DB.QueryRow("select count(*) from followers where actor = $1", victimActorURL).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("victim follower was unexpectedly modified (count = %d)", count)
+		}
+	}
 
 	t.Run("rejects key-owner impersonation", func(t *testing.T) {
 		req := signReq(attackerKeyURL, attackerKey, undoBody)
@@ -174,12 +247,162 @@ func TestActivityPubInboxAuth(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401; body=%q", rec.Code, rec.Body.String())
 		}
-		var count int
-		if err := xx.DB.QueryRow("select count(*) from followers where actor = $1", victimActorURL).Scan(&count); err != nil {
-			t.Fatal(err)
+		assertFollowerPresent(t)
+	})
+
+	t.Run("rejects tampered body on draft signature", func(t *testing.T) {
+		req := signReq(victimActorURL+"#main-key", victimKey, otherBody)
+		req.Body = io.NopCloser(bytes.NewReader(undoBody))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%q", rec.Code, rec.Body.String())
 		}
-		if count != 1 {
-			t.Fatalf("victim follower was deleted by attacker (count = %d)", count)
+		assertFollowerPresent(t)
+	})
+
+	t.Run("rejects missing required signed headers on draft signature", func(t *testing.T) {
+		cases := []struct {
+			name string
+			hdrs []string
+		}{
+			{"missing digest", []string{"(request-target)", "host", "date"}},
+			{"missing request-target", []string{"host", "date", "digest"}},
+			{"missing host", []string{"(request-target)", "date", "digest"}},
+			{"missing date", []string{"(request-target)", "host", "digest"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := signReqOpts(victimActorURL+"#main-key", victimKey, "sive.rs", time.Now(), tc.hdrs, undoBody)
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401; body=%q", rec.Code, rec.Body.String())
+				}
+				assertFollowerPresent(t)
+			})
+		}
+	})
+
+	t.Run("rejects whitespace-smuggled headers parameter", func(t *testing.T) {
+		req := signReqOpts(victimActorURL+"#main-key", victimKey, "sive.rs", time.Now(), []string{"date"}, undoBody)
+		sig := req.Header.Get("Signature")
+		req.Header.Set("Signature", strings.Replace(sig, `,headers="date"`, `, headers="(request-target) host date digest"`, 1))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%q", rec.Code, rec.Body.String())
+		}
+		assertFollowerPresent(t)
+	})
+
+	t.Run("rejects stale and future Date headers", func(t *testing.T) {
+		for _, offset := range []time.Duration{-10 * time.Minute, 10 * time.Minute} {
+			req := signReqOpts(victimActorURL+"#main-key", victimKey, "sive.rs", time.Now().Add(offset), []string{"(request-target)", "host", "date", "digest"}, undoBody)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("offset %v: status = %d, want 401; body=%q", offset, rec.Code, rec.Body.String())
+			}
+			assertFollowerPresent(t)
+		}
+	})
+
+	t.Run("rejects X-Forwarded-Host spoofing on draft signature", func(t *testing.T) {
+		req := signReqOpts(victimActorURL+"#main-key", victimKey, "attacker.example", time.Now(), []string{"(request-target)", "host", "date", "digest"}, undoBody)
+		req.Header.Set("X-Forwarded-Host", "attacker.example")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%q", rec.Code, rec.Body.String())
+		}
+		assertFollowerPresent(t)
+	})
+
+	t.Run("rejects RFC 9421 missing required components or tampered body", func(t *testing.T) {
+		cases := []struct {
+			name string
+			req  func(*testing.T) *http.Request
+		}{
+			{
+				name: "missing content-digest",
+				req: func(t *testing.T) *http.Request {
+					return signRFCReq(t, "https://sive.rs/d/inbox", "sive.rs", undoBody, []string{"@method", "@authority", "@path"})
+				},
+			},
+			{
+				name: "tampered body with content-digest",
+				req: func(t *testing.T) *http.Request {
+					req := signRFCReq(t, "https://sive.rs/d/inbox", "sive.rs", otherBody, []string{"@method", "@authority", "@path", "content-digest"})
+					req.Body = io.NopCloser(bytes.NewReader(undoBody))
+					return req
+				},
+			},
+			{
+				name: "missing authority/host",
+				req: func(t *testing.T) *http.Request {
+					return signRFCReq(t, "https://sive.rs/d/inbox", "sive.rs", undoBody, []string{"@method", "@path", "content-digest"})
+				},
+			},
+			{
+				name: "missing path",
+				req: func(t *testing.T) *http.Request {
+					return signRFCReq(t, "https://sive.rs/d/inbox", "sive.rs", undoBody, []string{"@method", "@authority", "content-digest"})
+				},
+			},
+			{
+				name: "missing method",
+				req: func(t *testing.T) *http.Request {
+					return signRFCReq(t, "https://sive.rs/d/inbox", "sive.rs", undoBody, []string{"@authority", "@path", "content-digest"})
+				},
+			},
+			{
+				name: "missing created and date",
+				req: func(t *testing.T) *http.Request {
+					return signRFCNoCreated(undoBody, "")
+				},
+			},
+			{
+				name: "stale created timestamp",
+				req: func(t *testing.T) *http.Request {
+					return signRFCNoCreated(undoBody, fmt.Sprintf(";created=%d", time.Now().Add(-10*time.Minute).Unix()))
+				},
+			},
+			{
+				name: "X-Forwarded-Host spoofing",
+				req: func(t *testing.T) *http.Request {
+					req := signRFCReq(t, "https://attacker.example/d/inbox", "attacker.example", undoBody, []string{"@method", "@authority", "@path", "content-digest"})
+					req.Header.Set("X-Forwarded-Host", "attacker.example")
+					return req
+				},
+			},
+			{
+				name: "X-Forwarded-Proto spoofing",
+				req: func(t *testing.T) *http.Request {
+					req := signRFCReq(t, "http://sive.rs/d/inbox", "sive.rs", undoBody, []string{"@method", "@target-uri", "content-digest"})
+					req.Header.Set("X-Forwarded-Proto", "http")
+					return req
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, tc.req(t))
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401; body=%q", rec.Code, rec.Body.String())
+				}
+				assertFollowerPresent(t)
+			})
+		}
+	})
+
+	t.Run("accepts valid RFC 9421 signed request", func(t *testing.T) {
+		req := signRFCReq(t, "https://sive.rs/d/inbox", "sive.rs", otherBody, []string{"@method", "@authority", "@path", "content-digest"})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%q", rec.Code, rec.Body.String())
 		}
 	})
 

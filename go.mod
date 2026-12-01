@@ -4,6 +4,8 @@ go 1.27.1
 
 require (
 	github.com/chai2010/webp v1.4.0
+	github.com/dadrus/httpsig v0.12.0
+	github.com/dunglas/httpsfv v1.1.2
 	github.com/go-ap/activitypub v0.0.0-20261117195929-f28d9e613601
 	github.com/go-ap/auth v0.0.0-20261130124356-3b2dbca504f4
 	github.com/go-ap/httpsig v0.0.0-20221203064646-3647b4d88fdf
@@ -19,8 +21,6 @@ require (
 	github.com/bits-and-blooms/bitset v1.30.0 // indirect
 	github.com/carlmjohnson/requests v0.26.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/dadrus/httpsig v0.12.0 // indirect
-	github.com/dunglas/httpsfv v1.1.2 // indirect
 	github.com/go-ap/client v0.0.0-20261120081857-63bcf50ed653 // indirect
 	github.com/go-ap/errors v0.0.0-20261107170344-5391268d9d2c // indirect
 	github.com/go-ap/filters v0.0.0-20261120081820-5ee59de928b0 // indirect

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dunglas/httpsfv"
 	vocab "github.com/go-ap/activitypub"
 	"github.com/go-ap/auth"
 	"github.com/go-ap/httpsig"
@@ -29,12 +31,14 @@ import (
 )
 
 const (
-	ActorID        = "https://sive.rs/d"
-	ActorInbox     = "https://sive.rs/d/inbox"
-	ActorOutbox    = "https://sive.rs/d/outbox"
-	ActorFollowers = "https://sive.rs/d/followers"
-	KeyID          = "https://sive.rs/d#main-key"
-	PostBase       = "https://sive.rs/d/posts/" // + Tweet.ID
+	ActorID          = "https://sive.rs/d"
+	ActorInbox       = "https://sive.rs/d/inbox"
+	ActorOutbox      = "https://sive.rs/d/outbox"
+	ActorFollowers   = "https://sive.rs/d/followers"
+	KeyID            = "https://sive.rs/d#main-key"
+	PostBase         = "https://sive.rs/d/posts/" // + Tweet.ID
+	inboxHost        = "sive.rs"
+	maxSignatureSkew = 5 * time.Minute
 )
 
 type apClient struct {
@@ -289,8 +293,28 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	// Replace body so the verifier can read it (digest verification)
+	// Ignore spoofable proxy headers and pin verification to our canonical inbox host/scheme.
+	// go-ap/auth otherwise overrides r.Host from X-Forwarded-Host and scheme from X-Forwarded-Proto.
+	r.Header.Del("X-Forwarded-Host")
+	r.Header.Del("X-Forwarded-Proto")
+	r.Host = inboxHost
+	r.Header.Set("Host", inboxHost)
+	if r.URL != nil {
+		u := *r.URL
+		u.Scheme = "https"
+		u.Host = inboxHost
+		r.URL = &u
+	}
+
+	keyIDs, err := validateInboxSignatureRequest(r, body)
+	if err != nil || len(keyIDs) == 0 {
+		http.Error(w, "inbox signature verification failed", 401)
+		return
+	}
+
+	// Replace body so the RFC 9421 verifier can read it for Content-Digest verification.
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.GetBody = nil
 
 	// ── Verify inbound request using go-ap/auth (HTTP Signatures) ──
 	remoteActor, err := inboundVerifier.Verify(r)
@@ -300,11 +324,6 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	actorURL := remoteActor.ID.String()
 
-	keyIDs := extractSignatureKeyIDs(r)
-	if len(keyIDs) == 0 {
-		http.Error(w, "inbox signature verification failed", 401)
-		return
-	}
 	for _, keyID := range keyIDs {
 		if !sameOrigin(keyID, actorURL) {
 			http.Error(w, "inbox signature key origin mismatch", 401)
@@ -675,40 +694,222 @@ func mentionsMe(note *vocab.Object) bool {
 	return itemRefEquals(note.Tag, me)
 }
 
-var rfcKeyIDRe = regexp.MustCompile(`;\s*keyid="([^"]+)"`)
+func validateInboxSignatureRequest(r *http.Request, body []byte) ([]string, error) {
+	if len(r.Header.Values("Signature-Input")) > 0 {
+		if r.Header.Get("Signature-Input") == "" {
+			return nil, fmt.Errorf("empty Signature-Input header")
+		}
+		return validateRFCSignatureRequest(r)
+	}
+	return validateDraftSignatureRequest(r, body)
+}
 
-func extractSignatureKeyIDs(r *http.Request) []string {
-	if r.Header.Get("Signature-Input") != "" {
-		var ids []string
-		for _, v := range r.Header.Values("Signature-Input") {
-			for _, m := range rfcKeyIDRe.FindAllStringSubmatch(v, -1) {
-				ids = append(ids, m[1])
+func validateDraftSignatureRequest(r *http.Request, body []byte) ([]string, error) {
+	sigVals := r.Header.Values("Signature")
+	authVals := r.Header.Values("Authorization")
+
+	var raw string
+	switch {
+	case len(sigVals) > 0:
+		if len(sigVals) != 1 || sigVals[0] == "" {
+			return nil, fmt.Errorf("invalid Signature header")
+		}
+		for _, a := range authVals {
+			if strings.Contains(a, "keyId") || strings.Contains(a, "headers") || strings.Contains(a, "signature") {
+				return nil, fmt.Errorf("conflicting Signature and Authorization headers")
 			}
 		}
-		return ids
+		raw = sigVals[0]
+	case len(authVals) > 0:
+		if len(authVals) != 1 || !strings.HasPrefix(authVals[0], "Signature ") {
+			return nil, fmt.Errorf("invalid Authorization header")
+		}
+		raw = strings.TrimPrefix(authVals[0], "Signature ")
+	default:
+		return nil, fmt.Errorf("missing signature header")
 	}
 
-	raw := r.Header.Get("Signature")
-	if raw == "" {
-		authHdr := r.Header.Get("Authorization")
-		if len(authHdr) > len("Signature ") && strings.EqualFold(authHdr[:len("Signature ")], "Signature ") {
-			raw = authHdr[len("Signature "):]
-		}
-	}
-	if raw == "" {
-		return nil
-	}
-	var ids []string
+	var (
+		keyID      string
+		signedHdrs map[string]bool
+		seenKeyID  bool
+		seenHdrs   bool
+		seenSig    bool
+	)
 	for part := range strings.SplitSeq(raw, ",") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok && strings.EqualFold(strings.TrimSpace(k), "keyId") {
-			v = strings.Trim(strings.TrimSpace(v), `"`)
-			if v != "" {
-				ids = append(ids, v)
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			return nil, fmt.Errorf("malformed signature parameter")
+		}
+		// go-fed/httpsig matches exact untrimmed keys and silently falls back to
+		// ["date"] if "headers" has surrounding whitespace; reject any mismatch.
+		if strings.TrimSpace(k) != k {
+			return nil, fmt.Errorf("unexpected whitespace in signature parameter key")
+		}
+		v = strings.Trim(v, `"`)
+		switch k {
+		case "keyId":
+			if seenKeyID || v == "" {
+				return nil, fmt.Errorf("invalid keyId parameter")
+			}
+			seenKeyID = true
+			keyID = v
+		case "headers":
+			if seenHdrs || v == "" {
+				return nil, fmt.Errorf("invalid headers parameter")
+			}
+			seenHdrs = true
+			signedHdrs = make(map[string]bool)
+			for h := range strings.SplitSeq(v, " ") {
+				if h != "" {
+					signedHdrs[strings.ToLower(h)] = true
+				}
+			}
+		case "signature":
+			if seenSig || v == "" {
+				return nil, fmt.Errorf("invalid signature parameter")
+			}
+			seenSig = true
+		}
+	}
+	if !seenKeyID || !seenHdrs || !seenSig {
+		return nil, fmt.Errorf("missing required signature parameters")
+	}
+
+	for _, reqHdr := range []string{"(request-target)", "host", "date", "digest"} {
+		if !signedHdrs[reqHdr] {
+			return nil, fmt.Errorf("missing required signed header %q", reqHdr)
+		}
+	}
+
+	if err := verifyFreshDate(r.Header); err != nil {
+		return nil, err
+	}
+	if err := verifyDraftDigest(r.Header, body); err != nil {
+		return nil, err
+	}
+	return []string{keyID}, nil
+}
+
+func validateRFCSignatureRequest(r *http.Request) ([]string, error) {
+	dict, err := httpsfv.UnmarshalDictionary(r.Header.Values("Signature-Input"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid Signature-Input: %w", err)
+	}
+	names := dict.Names()
+	if len(names) == 0 {
+		return nil, fmt.Errorf("empty Signature-Input dictionary")
+	}
+
+	var keyIDs []string
+	for _, label := range names {
+		member, _ := dict.Get(label)
+		list, ok := member.(httpsfv.InnerList)
+		if !ok || list.Params == nil {
+			return nil, fmt.Errorf("invalid Signature-Input member %q", label)
+		}
+
+		rawKeyID, ok := list.Params.Get("keyid")
+		keyID, isStr := rawKeyID.(string)
+		if !ok || !isStr || keyID == "" {
+			return nil, fmt.Errorf("missing keyid in Signature-Input %q", label)
+		}
+		keyIDs = append(keyIDs, keyID)
+
+		covered := make(map[string]bool, len(list.Items))
+		for _, item := range list.Items {
+			name, ok := item.Value.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid component identifier in Signature-Input %q", label)
+			}
+			if item.Params != nil {
+				if _, hasReq := item.Params.Get("req"); hasReq {
+					return nil, fmt.Errorf("unexpected req parameter on %q", name)
+				}
+				if _, hasKey := item.Params.Get("key"); hasKey {
+					continue
+				}
+			}
+			covered[name] = true
+		}
+
+		// Require body digest, method, host/authority, and path coverage.
+		if !covered["content-digest"] {
+			return nil, fmt.Errorf("Signature-Input %q must cover content-digest", label)
+		}
+		if !covered["@method"] {
+			return nil, fmt.Errorf("Signature-Input %q must cover @method", label)
+		}
+		if !covered["@authority"] && !covered["@target-uri"] && !covered["host"] {
+			return nil, fmt.Errorf("Signature-Input %q must cover authority or host", label)
+		}
+		if !covered["@path"] && !covered["@target-uri"] && !covered["@request-target"] {
+			return nil, fmt.Errorf("Signature-Input %q must cover path or target", label)
+		}
+
+		if rawCreated, hasCreated := list.Params.Get("created"); hasCreated {
+			created, ok := rawCreated.(int64)
+			if !ok {
+				return nil, fmt.Errorf("invalid created parameter in Signature-Input %q", label)
+			}
+			diff := time.Since(time.Unix(created, 0))
+			if diff < -maxSignatureSkew || diff > maxSignatureSkew {
+				return nil, fmt.Errorf("Signature-Input %q created outside allowed window", label)
+			}
+		} else {
+			if !covered["date"] {
+				return nil, fmt.Errorf("Signature-Input %q must include created or cover date", label)
+			}
+			if err := verifyFreshDate(r.Header); err != nil {
+				return nil, err
 			}
 		}
 	}
-	return ids
+	return keyIDs, nil
+}
+
+func verifyFreshDate(h http.Header) error {
+	vals := h.Values("Date")
+	if len(vals) != 1 {
+		return fmt.Errorf("missing or multiple Date headers")
+	}
+	t, err := http.ParseTime(vals[0])
+	if err != nil {
+		return fmt.Errorf("invalid Date header: %w", err)
+	}
+	diff := time.Since(t)
+	if diff < -maxSignatureSkew || diff > maxSignatureSkew {
+		return fmt.Errorf("Date header outside allowed window")
+	}
+	return nil
+}
+
+func verifyDraftDigest(h http.Header, body []byte) error {
+	vals := h.Values("Digest")
+	if len(vals) == 0 {
+		return fmt.Errorf("missing Digest header")
+	}
+	want := sha256.Sum256(body)
+	foundSHA256 := false
+	for _, hdr := range vals {
+		for entry := range strings.SplitSeq(hdr, ",") {
+			alg, val, ok := strings.Cut(strings.TrimSpace(entry), "=")
+			if !ok {
+				return fmt.Errorf("malformed Digest entry")
+			}
+			if strings.EqualFold(strings.TrimSpace(alg), "SHA-256") {
+				got, err := base64.StdEncoding.DecodeString(strings.TrimSpace(val))
+				if err != nil || subtle.ConstantTimeCompare(got, want[:]) != 1 {
+					return fmt.Errorf("SHA-256 Digest mismatch")
+				}
+				foundSHA256 = true
+			}
+		}
+	}
+	if !foundSHA256 {
+		return fmt.Errorf("missing SHA-256 Digest")
+	}
+	return nil
 }
 
 func sameOrigin(a, b string) bool {
