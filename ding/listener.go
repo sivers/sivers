@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"github.com/lib/pq"
 	"log"
@@ -59,7 +60,7 @@ func mysite() {
 }
 
 // PostgreSQL LISTEN for NOTIFY channels that need to be named in 2 places, below:
-func listener(stop <-chan struct{}) {
+func listener(ctx context.Context, stop <-chan struct{}) {
 	var jobs sync.WaitGroup
 	defer jobs.Wait()
 	lq := pq.NewListener(xx.DSN,
@@ -117,7 +118,7 @@ func listener(stop <-chan struct{}) {
 				err := xx.DB.QueryRow("select id, time, message from tweets where id = $1", id).Scan(&tw.ID, &tw.Time, &tw.Message)
 				if err == nil {
 					log.Printf("POSTing Tweet: %s", tw.Message)
-					jobs.Go(func() { post2Fedi(tw) })
+					jobs.Go(func() { post2Fedi(ctx, tw) })
 					jobs.Go(func() { post2Bluesky(tw) })
 					jobs.Go(func() { post2X(tw) })
 					jobs.Go(func() { post2Telegram(tw) })

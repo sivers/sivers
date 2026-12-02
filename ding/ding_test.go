@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -674,7 +675,7 @@ func TestActivityPubSSRF(t *testing.T) {
 			"https://169.254.169.254/inbox",
 			"http://example.com/inbox",
 		} {
-			if err := signedPost(u, []byte(`{}`)); err == nil {
+			if err := signedPost(context.Background(), u, []byte(`{}`)); err == nil {
 				t.Errorf("signedPost(%q) succeeded, want error", u)
 			}
 		}
@@ -735,6 +736,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 		inboundClient = origInbound
 		outboundHTTP = origOutbound
 		followLimiter = origLimiter
+		remoteKeys.clear()
 		_, _ = xx.DB.Exec("delete from followers where actor = $1", actorURL)
 		_, _ = xx.DB.Exec("delete from mentions where userid = $1", actorURL)
 	})
@@ -757,6 +759,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	mux := router()
 
 	t.Run("Follow rejects wrong target object", func(t *testing.T) {
+		remoteKeys.clear()
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/bad","actor":"` + actorURL + `","object":"https://someone-else.example/u"}`)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, signReq(body))
@@ -766,6 +769,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	})
 
 	t.Run("Follow rejects cross-origin remoteInbox", func(t *testing.T) {
+		remoteKeys.clear()
 		servedInbox.Store("https://victim.other.example/inbox")
 		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/xorigin","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
@@ -778,6 +782,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 
 	t.Run("Follow rejects non-https remoteInbox", func(t *testing.T) {
 		followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
+		remoteKeys.clear()
 		servedInbox.Store("http://remote.example.com/users/alice/inbox")
 		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/http","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
@@ -790,6 +795,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 
 	t.Run("valid Follow saves follower, sends Accept async, and enforces rate limit", func(t *testing.T) {
 		followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
+		remoteKeys.clear()
 		servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/1","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
 
@@ -995,7 +1001,7 @@ func TestDeliverToInboxesDedupAndConcurrency(t *testing.T) {
 		"https://a.example.com/inbox", // duplicate
 	}
 	start := time.Now()
-	deliverToInboxes(inboxes, []byte(`{"type":"Create"}`))
+	deliverToInboxes(context.Background(), inboxes, []byte(`{"type":"Create"}`))
 	elapsed := time.Since(start)
 
 	if hits.Load() != 4 {
@@ -1698,6 +1704,97 @@ func TestActivityPubInboxHardening(t *testing.T) {
 			t.Fatal("expected c to expire after TTL")
 		}
 	})
+}
+
+func TestFollowGroupKey(t *testing.T) {
+	cases := map[string]string{
+		"https://evil.example/u":       "evil.example",
+		"https://a.evil.example/u":     "evil.example",
+		"https://b.c.evil.example/u":   "evil.example",
+		"https://A.EVIL.EXAMPLE:443/u": "evil.example",
+		"https://mastodon.social/u/x":  "mastodon.social",
+		"https://203.0.113.9/u":        "203.0.113.0/24",
+		"https://203.0.113.200/u":      "203.0.113.0/24",
+		"https://[2001:db8:1:2::9]/u":  "2001:db8:1:2::/64",
+		"https://[2001:db8:1:2::a]/u":  "2001:db8:1:2::/64",
+	}
+	for raw, want := range cases {
+		if got := followGroupKey(raw); got != want {
+			t.Errorf("followGroupKey(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	exact, pattern := followerGroupMatch("evil.example")
+	if exact != "evil.example" || pattern != "%.evil.example" {
+		t.Errorf("host group match = %q, %q", exact, pattern)
+	}
+	exact, pattern = followerGroupMatch("203.0.113.0/24")
+	if exact != "203.0.113" || pattern != "203.0.113.%" {
+		t.Errorf("ipv4 group match = %q, %q", exact, pattern)
+	}
+}
+
+func TestStoredProfileBounded(t *testing.T) {
+	small := []byte(`{"id":"https://remote.example/u"}`)
+	if got := storedProfile(nil, small); !bytes.Equal(got, small) {
+		t.Fatalf("small raw profile not preserved: %q", got)
+	}
+	if got := storedProfile(nil, make([]byte, maxProfileBytes+1)); got != nil {
+		t.Fatalf("oversized raw profile stored %d bytes, want nil", len(got))
+	}
+
+	hugeName := vocab.Content(strings.Repeat("x", maxProfileBytes*2))
+	actor := &vocab.Actor{
+		ID:   vocab.IRI("https://remote.example/u"),
+		Type: vocab.PersonType,
+		Name: vocab.NaturalLanguageValues{vocab.NilLangRef: hugeName},
+	}
+	if got := storedProfile(actor, nil); len(got) > maxProfileBytes {
+		t.Fatalf("stored profile = %d bytes, want <= %d", len(got), maxProfileBytes)
+	}
+}
+
+func TestInboxHealthTracker(t *testing.T) {
+	h := newInboxHealthTracker(2, 2, time.Minute)
+	inbox := "https://slow.example/inbox"
+
+	if !h.allow(inbox) {
+		t.Fatal("unknown inbox should be allowed")
+	}
+	h.fail(inbox)
+	if !h.allow(inbox) {
+		t.Fatal("inbox below failure limit should be allowed")
+	}
+	h.fail(inbox)
+	if h.allow(inbox) {
+		t.Fatal("inbox at failure limit should be skipped")
+	}
+	h.succeed(inbox)
+	if !h.allow(inbox) {
+		t.Fatal("success should clear failures")
+	}
+
+	// The tracker stays bounded when hostile inboxes keep failing.
+	h = newInboxHealthTracker(2, 1, time.Minute)
+	for i := range 10 {
+		h.fail("https://slow" + strconv.Itoa(i) + ".example/inbox")
+	}
+	if len(h.entries) > 2 {
+		t.Fatalf("tracker grew to %d entries, want <= 2", len(h.entries))
+	}
+}
+
+func TestDeliverToInboxesHonorsCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	deliverToInboxes(ctx, []string{
+		"https://a.example.com/inbox",
+		"https://b.example.com/inbox",
+	}, []byte(`{"type":"Create"}`))
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("delivery with cancelled context took %v", elapsed)
+	}
 }
 
 const PGSETUP = `

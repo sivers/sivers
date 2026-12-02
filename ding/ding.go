@@ -59,7 +59,7 @@ func main() {
 	stop := make(chan struct{})
 	listenerDone := make(chan struct{})
 	go func() {
-		listener(stop)
+		listener(appCtx, stop)
 		close(listenerDone)
 	}()
 
@@ -80,12 +80,19 @@ func main() {
 
 	log.Println("ding shutdown")
 	close(stop)
+	// Cancelling appCtx aborts in-flight outbound deliveries (including the
+	// fediverse fan-out), so a tarpitting inbox cannot hold shutdown open.
+	appCancel()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown: %v", err)
 	}
 	shutdownCancel()
-	<-listenerDone
+	select {
+	case <-listenerDone:
+	case <-time.After(30 * time.Second):
+		log.Println("listener shutdown timed out")
+	}
 
 	closing, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	if err := tdlibClient.Close(closing); err != nil {
