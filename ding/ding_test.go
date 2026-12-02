@@ -888,6 +888,84 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 			t.Fatalf("mentions count = %d, want 1", count)
 		}
 	})
+
+	t.Run("Create requires note id, strips markup, caps length, and is idempotent", func(t *testing.T) {
+		origCreate := createLimiter
+		createLimiter = newRateLimiter(time.Minute, 10, 10)
+		t.Cleanup(func() { createLimiter = origCreate })
+
+		mention := func(id, content string) []byte {
+			return []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/` + id + `","actor":"` + actorURL + `","object":{"type":"Note","id":"` + id + `","attributedTo":"` + actorURL + `","to":["https://sive.rs/d"],"content":"` + content + `"}}`)
+		}
+		post := func(body []byte) int {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, signReq(body))
+			return rec.Code
+		}
+
+		// no id: rejected instead of inserted with apub = ""
+		if code := post(mention("", "no id")); code != http.StatusBadRequest {
+			t.Fatalf("no note id status = %d, want 400", code)
+		}
+
+		// markup is stripped before storage, whether literal or entity-encoded
+		want := "hi there alert(1)"
+		htmlBody := mention(actorURL+"/n/html", `<p>hi <b>there</b><script>alert(1)</script></p>`)
+		if code := post(htmlBody); code != http.StatusOK {
+			t.Fatalf("html mention status = %d, want 200", code)
+		}
+		var message string
+		if err := xx.DB.QueryRow("select message from mentions where apub = $1", actorURL+"/n/html").Scan(&message); err != nil {
+			t.Fatal(err)
+		}
+		if message != want {
+			t.Fatalf("stored message = %q, want %q", message, want)
+		}
+		escapedBody := mention(actorURL+"/n/escaped", `&lt;p&gt;hi &lt;b&gt;there&lt;/b&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;/p&gt;`)
+		if code := post(escapedBody); code != http.StatusOK {
+			t.Fatalf("escaped mention status = %d, want 200", code)
+		}
+		if err := xx.DB.QueryRow("select message from mentions where apub = $1", actorURL+"/n/escaped").Scan(&message); err != nil {
+			t.Fatal(err)
+		}
+		if message != want {
+			t.Fatalf("stored escaped message = %q, want %q", message, want)
+		}
+
+		// replay of the same note id is idempotent
+		if code := post(htmlBody); code != http.StatusOK {
+			t.Fatalf("replayed mention status = %d, want 200", code)
+		}
+		var count int
+		if err := xx.DB.QueryRow("select count(*) from mentions where apub = $1", actorURL+"/n/html").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("mentions count = %d after replay, want 1", count)
+		}
+
+		// oversized content is capped
+		bigBody := mention(actorURL+"/n/big", strings.Repeat("x", maxMentionBytes*4))
+		if code := post(bigBody); code != http.StatusOK {
+			t.Fatalf("oversized mention status = %d, want 200", code)
+		}
+		var size int
+		if err := xx.DB.QueryRow("select length(message) from mentions where apub = $1", actorURL+"/n/big").Scan(&size); err != nil {
+			t.Fatal(err)
+		}
+		if size > maxMentionBytes {
+			t.Fatalf("stored message length = %d, want <= %d", size, maxMentionBytes)
+		}
+
+		// mentions are rate limited per origin
+		createLimiter = newRateLimiter(time.Minute, 1, 1)
+		if code := post(mention(actorURL+"/n/rl1", "one")); code != http.StatusOK {
+			t.Fatalf("first limited mention status = %d, want 200", code)
+		}
+		if code := post(mention(actorURL+"/n/rl2", "two")); code != http.StatusTooManyRequests {
+			t.Fatalf("second limited mention status = %d, want 429", code)
+		}
+	})
 }
 
 func TestDeliverToInboxesDedupAndConcurrency(t *testing.T) {

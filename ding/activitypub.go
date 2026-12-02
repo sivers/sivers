@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dunglas/httpsfv"
 	vocab "github.com/go-ap/activitypub"
@@ -62,6 +63,11 @@ const (
 	followWindow           = time.Minute
 	followPerOriginLimit   = 10
 	followGlobalLimit      = 60
+	createWindow           = time.Minute
+	createPerOriginLimit   = 10
+	createGlobalLimit      = 60
+	maxMentions            = 10000
+	maxMentionBytes        = 16 << 10 // 16 KiB
 )
 
 type inboxKeyIDsCtxKey struct{}
@@ -89,6 +95,7 @@ var (
 	inboxSem        = make(chan struct{}, maxInboxConcurrency)
 	remoteKeys      = newRemoteKeyCache(remoteKeyCacheSize, remoteKeyCacheTTL)
 	followLimiter   = newFollowRateLimiter(followWindow, followPerOriginLimit, followGlobalLimit)
+	createLimiter   = newRateLimiter(createWindow, createPerOriginLimit, createGlobalLimit)
 	acceptSem       = make(chan struct{}, maxAcceptConcurrency)
 	asContext       = []string{"https://www.w3.org/ns/activitystreams"}
 	asSecContext    = []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"}
@@ -629,22 +636,46 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			noteID := itemToString(note)
-			if noteID != "" && !sameOrigin(noteID, actorURL) {
+			if noteID == "" {
+				http.Error(w, "note id missing", http.StatusBadRequest)
+				return
+			}
+			if !sameOrigin(noteID, actorURL) {
 				http.Error(w, "note id origin mismatch", http.StatusForbidden)
 				return
 			}
-			content := vocab.ContentOf(*note)
+			if !createLimiter.allow(urlOrigin(actorURL)) {
+				http.Error(w, "too many mentions", http.StatusTooManyRequests)
+				return
+			}
+			content := cleanMentionContent(vocab.ContentOf(*note))
+			if content == "" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			var refsID *int
 			if inReplyTo := itemToString(note.InReplyTo); inReplyTo != "" {
 				refsID = matchPostID(inReplyTo)
 			}
-			_, err := xx.DB.Exec(
-				"insert into mentions (refs_id, userid, message, apub) values ($1, $2, $3, $4)",
-				refsID, actorURL, content, noteID,
+			// Bound the table, and treat replayed note ids as already seen.
+			res, err := xx.DB.Exec(
+				"insert into mentions (refs_id, userid, message, apub) select $1, $2, $3, $4 where (select count(*) from mentions) < $5 on conflict (apub) do nothing",
+				refsID, actorURL, content, noteID, maxMentions,
 			)
 			if err != nil {
 				xx.Oops(w, fmt.Errorf("save mention %s: %w", noteID, err))
 				return
+			}
+			if n, err := res.RowsAffected(); err == nil && n == 0 {
+				var exists bool
+				if err := xx.DB.QueryRow("select exists(select 1 from mentions where apub = $1)", noteID).Scan(&exists); err != nil {
+					xx.Oops(w, fmt.Errorf("check mention %s: %w", noteID, err))
+					return
+				}
+				if !exists {
+					http.Error(w, "mentions limit reached", http.StatusServiceUnavailable)
+					return
+				}
 			}
 		}
 		w.WriteHeader(http.StatusOK)
@@ -889,6 +920,32 @@ func fetchActorContext(parent context.Context, actorURL string) (*vocab.Actor, [
 		return nil, nil, fmt.Errorf("actor %s: not an actor", actorURL)
 	}
 	return act, body, nil
+}
+
+var tagRe = regexp.MustCompile(`(?s)<[^>]*>`)
+
+// Remote note content is HTML. mentions.message is plain text, so strip markup
+// (after decoding entities, so escaped markup is stripped too) and cap length.
+func cleanMentionContent(s string) string {
+	s = truncateUTF8(s, maxMentionBytes)
+	s = html.UnescapeString(s)
+	s = tagRe.ReplaceAllString(s, " ")
+	s = strings.ReplaceAll(s, "<", "")
+	s = strings.Join(strings.Fields(s), " ")
+	return truncateUTF8(s, maxMentionBytes)
+}
+
+func truncateUTF8(s string, max int) string {
+	if max < 0 {
+		max = 0
+	}
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max]
 }
 
 // check if to, cc, or tag contains my actorID.
