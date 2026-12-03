@@ -4,7 +4,7 @@ create function me.comments(_uri text, out head text, out body text) as $$
 		'comments', (select jsonb_agg(r) from (
 			select created_at as ymd,
 			name,
-			o.hyperlink(replace(comment, e'\n', e'\n<br>')) as comment
+			replace(o.hyperlink(comment), e'\n', e'\n<br>') as comment
 			from comments
 			where uri = $1
 			order by id

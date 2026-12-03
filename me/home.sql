@@ -8,7 +8,7 @@ create function me.home(out body text) as $$
 			limit 5
 		) r),
 		'tweets', (select jsonb_agg(t) from (
-			select time::date as ymd, o.hyperlink(replace(message, '&', '&amp;')) as tweet
+			select time::date as ymd, o.hyperlink(message) as tweet
 			from tweets
 			order by time desc
 			limit 5

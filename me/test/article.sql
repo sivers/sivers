@@ -9,8 +9,8 @@ topic:{{topic}}
 topic_name:{{topic_name}}
 body:{{{body}}}
 {{#comments}}
- cite: {{{name}}} ({{ymd}})
- p: {{comment}}
+ cite: {{name}} ({{ymd}})
+ p: {{{comment}}}
 {{/comments}}
 ');
 
@@ -28,7 +28,7 @@ insert into people (id, name, greeting) values (101, 'Beans Dog', 'Beans');
 insert into people (id, name, greeting) values (102, 'Buns Bims', 'Buns');
 insert into comments (person_id, uri, created_at, name, email, comment) values (100, 'one', '2026-01-24', 'Frankie', 'f@a.com', 'One nice comment ☺');
 insert into comments (person_id, uri, created_at, name, email, comment) values (101, 'l8r', '2026-04-21', 'Beanie', 'b@b.com', 'First l8r comment');
-insert into comments (person_id, uri, created_at, name, email, comment) values (102, 'l8r', '2026-04-22', 'Bunnie', 'u@u.com', 'Second l8r comment');
+insert into comments (person_id, uri, created_at, name, email, comment) values (102, 'l8r', '2026-04-22', 'Bunnie', 'u@u.com', e'Second <img src=x\nhttps://example.com/');
 
 select plan(2);
 select is(body, '<title>The One Thing | Derek Sivers</title><body>uri:one
@@ -57,7 +57,8 @@ body:<p>Not in book.</p>
  cite: Beanie (2026-04-21)
  p: First l8r comment
  cite: Bunnie (2026-04-22)
- p: Second l8r comment
+ p: Second &lt;img src=x
+<br><a href="https://example.com/">example.com/</a>
 </body>')
 from me.article('l8r');
 

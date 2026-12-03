@@ -1,7 +1,7 @@
 insert into countries (code, name) values ('GB', 'Great Britain');
 insert into templates (code, template) values ('me-wrap', '<html>{{{core}}}</html>');
 insert into templates (code, template) values ('me-commentpost', 'OK uri={{uri}},name={{name}}');
-insert into templates (code, template) values ('me-commentno', 'NO uri={{uri}},email={{email}},comment={{{comment}}}');
+insert into templates (code, template) values ('me-commentno', 'NO uri={{uri}},email={{email}},comment={{comment}}');
 
 insert into topics (uri) values ('test');
 insert into articles (topic, uri, posted, title, original) values ('test', 'apost', '2026-04-01', 'A Post', '<p>This is a post.</p>');
@@ -15,7 +15,7 @@ insert into ips (range, country, state, city) values ('[16843008,16843264)', 'GB
 select setval('people_id_seq', 1);
 select setval('comments_id_seq', 1);
 
-select plan(14);
+select plan(16);
 select is(count(*)::integer, 1, 'one comment') from comments;
 
 ---- A GOOD POST:
@@ -55,6 +55,13 @@ from me.comment_post(jsonb_build_object(
 	'uri', 'apost',
 	'email', ' willy@WONKA.com ',
 	'comment', 'A <strong>new</strong> comment.'));
+
+select is(head, null, 'empty head'),
+	is(body, '<html>NO uri=apost,email=willy@wonka.com,comment=&lt;img src=x onerror=alert(1)</html>', 'escapes unclosed tag')
+from me.comment_post(jsonb_build_object(
+	'uri', 'apost',
+	'email', 'willy@wonka.com',
+	'comment', '<img src=x onerror=alert(1)'));
 
 select is(head, e'303\r\nLocation: /apost', 'dupe sends back'),
 	is(body, null)
