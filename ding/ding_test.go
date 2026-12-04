@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,12 +179,12 @@ func TestActivityPubInboxAuth(t *testing.T) {
 	}))
 	defer attackerSrv.Close()
 
-	origInbound := inboundClient
-	inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+	origInbound := inboundHTTP
+	inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
 		"victim.example.com":   victimSrv,
 		"attacker.example.com": attackerSrv,
-	})}
-	t.Cleanup(func() { inboundClient = origInbound })
+	})
+	t.Cleanup(func() { inboundHTTP = origInbound })
 
 	if _, err := xx.DB.Exec(
 		"insert into followers (id, person_id, actor, inbox, profile, pubkey) values (3, 1, $1, $2, '{}', 'x')",
@@ -725,12 +727,12 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	testHC := newTestHTTPSClient(map[string]*httptest.Server{
 		"remote.example.com": remoteSrv,
 	})
-	origInbound := inboundClient
+	origInbound := inboundHTTP
 	origOutbound := outboundHTTP
-	inboundClient = &apClient{hc: testHC}
+	inboundHTTP = testHC
 	outboundHTTP = testHC
 	t.Cleanup(func() {
-		inboundClient = origInbound
+		inboundHTTP = origInbound
 		outboundHTTP = origOutbound
 		_, _ = xx.DB.Exec("delete from followers where actor = $1", actorURL)
 		_, _ = xx.DB.Exec("delete from mentions where userid = $1", actorURL)
@@ -777,6 +779,17 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 		servedInbox.Store("http://remote.example.com/users/alice/inbox")
 		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/http","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, signReq(body))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%q", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("Follow requires an inbox on the verified actor", func(t *testing.T) {
+		servedInbox.Store("")
+		defer servedInbox.Store(actorURL + "/inbox")
+		body := []byte(`{"type":"Follow","id":"` + actorURL + `/follow/no-inbox","actor":"` + actorURL + `","object":"` + ActorID + `"}`)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, signReq(body))
 		if rec.Code != http.StatusBadRequest {
@@ -885,6 +898,51 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 		}
 	})
 
+	t.Run("Create collects replies or mentions", func(t *testing.T) {
+		for i, tc := range []struct {
+			name, replyTo string
+			mention, save bool
+			ref           int64
+		}{
+			{"local reply alone", PostBase + "2", false, true, 2},
+			{"local reply with mention", PostBase + "2", true, true, 2},
+			{"reply to missing tweet", PostBase + "999", false, false, 0},
+			{"mention with missing tweet", PostBase + "999", true, true, 0},
+			{"unrelated remote reply", actorURL + "/post/1", false, false, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				id := fmt.Sprintf("%s/replies/%d", actorURL, i)
+				note := map[string]any{
+					"type": "Note", "id": id, "attributedTo": actorURL,
+					"inReplyTo": tc.replyTo, "content": "hello @d@sive.rs",
+				}
+				if tc.mention {
+					note["tag"] = []map[string]string{{"type": "Mention", "href": ActorID, "name": "@d@sive.rs"}}
+				}
+				body, err := json.Marshal(map[string]any{"type": "Create", "actor": actorURL, "object": note})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, signReq(body))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200; body=%q", rec.Code, rec.Body.String())
+				}
+				var ref sql.NullInt64
+				err = xx.DB.QueryRow("select refs_id from mentions where apub = $1", id).Scan(&ref)
+				if !tc.save {
+					if err != sql.ErrNoRows {
+						t.Fatalf("expected note to be ignored, query error = %v", err)
+					}
+					return
+				}
+				if want := (sql.NullInt64{Int64: tc.ref, Valid: tc.ref != 0}); err != nil || ref != want {
+					t.Fatalf("stored refs_id = %+v, error = %v; want %+v", ref, err, want)
+				}
+			})
+		}
+	})
+
 	t.Run("Create requires note id, strips markup, caps length, and is idempotent", func(t *testing.T) {
 		mention := func(id, content string) []byte {
 			return []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/` + id + `","actor":"` + actorURL + `","object":{"type":"Note","id":"` + id + `","attributedTo":"` + actorURL + `","to":["https://sive.rs/d"],"content":"` + content + `"}}`)
@@ -952,49 +1010,61 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 }
 
 func TestPost2FediFansOutDistinctInboxes(t *testing.T) {
-	var hits atomic.Int32
+	const inboxCount = maxTweetDeliveries + 1
+	started := make(chan struct{}, 2*inboxCount)
+	release := make(chan struct{})
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		time.Sleep(150 * time.Millisecond)
+		started <- struct{}{}
+		<-release
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer srv.Close()
 
 	origOutbound := outboundHTTP
-	outboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
-		"a.example.com": srv,
-		"b.example.com": srv,
-		"c.example.com": srv,
-		"d.example.com": srv,
-	})
+	outboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{"fanout.example.com": srv})
 	t.Cleanup(func() { outboundHTTP = origOutbound })
 
-	// Two different actors on the same instance share one inbox URL; the
-	// query's distinct must deliver to it exactly once.
-	inboxes := []string{
-		"https://a.example.com/inbox",
-		"https://a.example.com/inbox",
-		"https://b.example.com/inbox",
-		"https://c.example.com/inbox",
-		"https://d.example.com/inbox",
-	}
-	for i, inbox := range inboxes {
+	// Two actors share one inbox; each tweet should only go there once.
+	t.Cleanup(func() { _, _ = xx.DB.Exec(`delete from followers where actor like 'https://fanout.example.com/u/%'`) })
+	for i := range inboxCount + 1 {
 		if _, err := xx.DB.Exec("insert into followers (actor, inbox) values ($1, $2)",
-			fmt.Sprintf("https://fanout%d.example/u", i), inbox); err != nil {
+			fmt.Sprintf("https://fanout.example.com/u/%d", i),
+			fmt.Sprintf("https://fanout.example.com/inbox/%d", i%inboxCount),
+		); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { _, _ = xx.DB.Exec(`delete from followers where actor like 'https://fanout%.example/u'`) })
 
-	start := time.Now()
-	post2Fedi(context.Background(), Tweet{ID: 1, Time: time.Now(), Message: "hello"})
-	elapsed := time.Since(start)
-
-	if hits.Load() != 4 {
-		t.Fatalf("deliveries = %d, want 4 (deduplicated)", hits.Load())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var jobs sync.WaitGroup
+	defer func() {
+		cancel()
+		jobs.Wait()
+	}()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	for i := range 2 {
+		jobs.Go(func() {
+			post2Fedi(ctx, Tweet{ID: i + 1, Time: time.Now(), Message: "hello"})
+		})
 	}
-	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("delivery took %v, expected concurrent execution (<500ms)", elapsed)
+
+	for range maxTweetDeliveries {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for concurrent deliveries")
+		}
+	}
+	select {
+	case <-started:
+		t.Fatal("concurrent tweets exceeded the shared delivery limit")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	jobs.Wait()
+	if hits := maxTweetDeliveries + len(started); hits != 2*inboxCount {
+		t.Fatalf("deliveries = %d, want %d", hits, 2*inboxCount)
 	}
 }
 
@@ -1109,33 +1179,32 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 		}))
 		defer hugeSrv.Close()
 
-		origInbound := inboundClient
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+		origInbound := inboundHTTP
+		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
 			"huge.example.com": hugeSrv,
-		})}
-		t.Cleanup(func() { inboundClient = origInbound })
+		})
+		t.Cleanup(func() { inboundHTTP = origInbound })
 
-		// Direct apClient.Do (used by go-ap/auth key-loader.go) must fail with errResponseBodyTooLarge.
+		// The HTTP transport caps the body before a caller can read it all.
 		req, err := http.NewRequest("GET", "https://huge.example.com/key", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := inboundClient.Do(req)
+		resp, err := inboundHTTP.Do(req)
 		if err != nil {
 			t.Fatalf("Do failed: %v", err)
 		}
 		_, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if !errors.Is(readErr, errResponseBodyTooLarge) {
-			t.Fatalf("apClient.Do ReadAll err = %v, want errResponseBodyTooLarge", readErr)
+			t.Fatalf("key response ReadAll err = %v, want errResponseBodyTooLarge", readErr)
 		}
 
-		// CtxLoadIRI and fetchActorContext must also reject oversized responses.
-		if _, err := inboundClient.CtxLoadIRI(context.Background(), "https://huge.example.com/actor"); err == nil {
-			t.Fatal("CtxLoadIRI succeeded on oversized response, want error")
+		client := &verifyAPClient{
+			hc: inboundHTTP, ctx: context.Background(), origin: urlOrigin("https://huge.example.com"),
 		}
-		if _, err := fetchActorContext(context.Background(), "https://huge.example.com/actor"); err == nil {
-			t.Fatal("fetchActorContext succeeded on oversized response, want error")
+		if _, err := client.CtxLoadIRI(context.Background(), "https://huge.example.com/actor"); !errors.Is(err, errResponseBodyTooLarge) {
+			t.Fatalf("CtxLoadIRI err = %v, want errResponseBodyTooLarge", err)
 		}
 
 		// End-to-end inbox verification triggering go-ap/auth key fetch must fail cleanly with 401.
@@ -1162,59 +1231,62 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("outbox serves all tweets in one page and ignores max_id", func(t *testing.T) {
-		for id := 100; id < 110; id++ {
+	t.Run("outbox serves one bounded page of recent posts", func(t *testing.T) {
+		const firstID, lastID = 100, 100 + outboxPageSize + 4
+		t.Cleanup(func() {
+			_, _ = xx.DB.Exec("delete from tweets where id between $1 and $2", firstID, lastID+1)
+		})
+		for id := firstID; id <= lastID; id++ {
 			if _, err := xx.DB.Exec(
-				"insert into tweets (id, time, message) values ($1, now(), $2)",
+				"insert into tweets (id, time, message) values ($1, '2026-04-01 00:00:00+00', $2)",
 				id, fmt.Sprintf("paged tweet %d", id),
 			); err != nil {
 				t.Fatal(err)
 			}
 		}
-		t.Cleanup(func() {
-			_, _ = xx.DB.Exec("delete from tweets where id >= 100")
-		})
+		if _, err := xx.DB.Exec("insert into tweets (id, time) values ($1, '2026-04-02 00:00:00+00')", lastID+1); err != nil {
+			t.Fatal(err)
+		}
 
-		fetchPage := func(path string) (int, struct {
-			ID           string            `json:"id"`
-			Next         string            `json:"next"`
-			OrderedItems []json.RawMessage `json:"orderedItems"`
-		}) {
-			req := httptest.NewRequest("GET", path, nil)
+		get := func(path string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set("Accept", "application/activity+json")
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
-			var p struct {
-				ID           string            `json:"id"`
-				Next         string            `json:"next"`
-				OrderedItems []json.RawMessage `json:"orderedItems"`
-			}
-			if rec.Code == http.StatusOK {
-				if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
-					t.Fatal(err)
-				}
-			}
-			return rec.Code, p
+			return rec
+		}
+		root := get("/d/outbox")
+		var collection struct {
+			TotalItems int    `json:"totalItems"`
+			First      string `json:"first"`
+		}
+		if err := json.Unmarshal(root.Body.Bytes(), &collection); root.Code != http.StatusOK || err != nil {
+			t.Fatalf("outbox status = %d, error = %v", root.Code, err)
+		}
+		if collection.TotalItems != outboxPageSize || collection.First != ActorOutbox+"?page=true" {
+			t.Fatalf("unexpected outbox collection: %+v", collection)
 		}
 
-		code, page := fetchPage("/d/outbox?page=true")
-		if code != http.StatusOK {
-			t.Fatalf("page status = %d, want 200", code)
+		rec := get("/d/outbox?page=true&max_id=100")
+		var page struct {
+			Next         string `json:"next"`
+			OrderedItems []struct {
+				ID string `json:"id"`
+			} `json:"orderedItems"`
 		}
-		if len(page.OrderedItems) != 12 { // 2 seeded + 10 inserted
-			t.Fatalf("page items = %d, want 12", len(page.OrderedItems))
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("outbox page status = %d, error = %v", rec.Code, err)
 		}
-		if page.Next != "" {
-			t.Fatalf("page next = %q, want empty", page.Next)
+		if page.Next != "" || len(page.OrderedItems) != outboxPageSize {
+			t.Fatalf("outbox page next = %q, items = %d", page.Next, len(page.OrderedItems))
 		}
-
-		// max_id is ignored: the full outbox still comes back.
-		code2, page2 := fetchPage("/d/outbox?page=true&max_id=100")
-		if code2 != http.StatusOK {
-			t.Fatalf("max_id page status = %d, want 200", code2)
+		for i, item := range page.OrderedItems {
+			if want := fmt.Sprintf("%s%d#create", PostBase, lastID-i); item.ID != want {
+				t.Fatalf("outbox item %d = %q, want %q", i, item.ID, want)
+			}
 		}
-		if len(page2.OrderedItems) != 12 {
-			t.Fatalf("max_id page items = %d, want 12", len(page2.OrderedItems))
+		if code := get(fmt.Sprintf("/d/posts/%d", lastID+1)).Code; code != http.StatusNotFound {
+			t.Fatalf("post without a message status = %d, want 404", code)
 		}
 	})
 }
@@ -1268,11 +1340,11 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		origInbound := inboundClient
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+		origInbound := inboundHTTP
+		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
 			"slow.example.com": srv,
-		})}
-		t.Cleanup(func() { inboundClient = origInbound })
+		})
+		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://slow.example.com/u","object":{"type":"Note","content":"hi"}}`)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1360,13 +1432,13 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}))
 		defer sameSrv.Close()
 
-		origInbound := inboundClient
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+		origInbound := inboundHTTP
+		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
 			"victim-owner.example.com":   victimSrv,
 			"attacker-owner.example.com": attackerSrv,
 			"same-owner.example.com":     sameSrv,
-		})}
-		t.Cleanup(func() { inboundClient = origInbound })
+		})
+		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		xBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + victimActorURL + `","object":{"type":"Note","content":"hi"}}`)
 		rec := httptest.NewRecorder()
@@ -1394,12 +1466,12 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		origInbound := inboundClient
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
+		origInbound := inboundHTTP
+		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
 			"multi-a.example.com": srv,
 			"multi-b.example.com": srv,
-		})}
-		t.Cleanup(func() { inboundClient = origInbound })
+		})
+		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://multi-a.example.com/u","object":{"type":"Note","content":"hi"}}`)
 		sum := sha256.Sum256(body)

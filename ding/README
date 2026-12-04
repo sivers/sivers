@@ -12,10 +12,12 @@ That's the sound of PostgreSQL NOTIFY telling Go it's time to...
 
 That's the sound of an incoming HTTP request to my...
 
-* ActivityPub inbox
+* ActivityPub inbox for follows, unfollows, replies, and mentions of @d@sive.rs
 * WhatsApp endpoint
 * Weixin endpoint
 
+The ActivityPub outbox shows the latest 20 tweets. Older posts keep their own
+URLs. WebFinger is served separately by sive.rs.
 
 Daemons make the "ding!".  It's one "ding" binary that has...
 

@@ -1,14 +1,17 @@
 package main
 
+// This file is the bridge: serves the actor and its posts,
+// manages follows, sends tweets, collects replies and mentions.
+//
+// Inbox authentication in activitypub_verify.go 
+// Remote HTTP policy in activitypub_http.go
+// ... so the account logic doesn't have to handle either.
+
 import (
-	"bytes"
 	"context"
 	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/x509"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -18,8 +21,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -28,45 +29,23 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/dunglas/httpsfv"
 	vocab "github.com/go-ap/activitypub"
-	"github.com/go-ap/auth"
-	"github.com/go-ap/httpsig"
 	"sive.rs/sivers/internal/xx"
 )
 
 const (
-	ActorID               = "https://sive.rs/d"
-	ActorOutbox           = "https://sive.rs/d/outbox"
-	ActorFollowers        = "https://sive.rs/d/followers"
-	KeyID                 = "https://sive.rs/d#main-key"
-	PostBase              = "https://sive.rs/d/posts/" // + Tweet.ID
-	inboxHost             = "sive.rs"
-	maxSignatureSkew      = 5 * time.Minute
-	maxInboxBodyBytes     = 1 << 20 // 1 MiB
-	maxRemoteBodyBytes    = 1 << 20 // 1 MiB
-	maxFollowers          = 10000
-	maxRFCSignatureLabels = 2
-	inboxVerifyTimeout    = 8 * time.Second
-	maxMentions           = 10000
-	maxMentionBytes       = 16 << 10 // 16 KiB
+	ActorID            = "https://sive.rs/d"
+	ActorOutbox        = "https://sive.rs/d/outbox"
+	ActorFollowers     = "https://sive.rs/d/followers"
+	KeyID              = "https://sive.rs/d#main-key"
+	PostBase           = "https://sive.rs/d/posts/" // + Tweet.ID
+	maxInboxBodyBytes  = 1 << 20                    // 1 MiB
+	maxFollowers       = 10000
+	maxTweetDeliveries = 8
+	outboxPageSize     = 20
+	maxMentions        = 10000
+	maxMentionBytes    = 16 << 10 // 16 KiB
 )
-
-type inboxKeyIDsCtxKey struct{}
-
-type apClient struct {
-	hc *http.Client
-}
-
-type actorVerifier interface {
-	Verify(*http.Request) (vocab.Actor, error)
-}
-
-type actorVerifierFunc func(*http.Request) (vocab.Actor, error)
-
-func (f actorVerifierFunc) Verify(r *http.Request) (vocab.Actor, error) {
-	return f(r)
-}
 
 // appCtx scopes outbound ActivityPub work that must outlive the request that
 // triggered it. main cancels it on shutdown so deliveries stop promptly.
@@ -75,8 +54,8 @@ var appCtx, appCancel = context.WithCancel(context.Background())
 var (
 	apubPrivateKey  *rsa.PrivateKey
 	outboundHTTP    *http.Client
-	inboundClient   *apClient
-	inboundVerifier actorVerifier
+	tweetDeliveries = make(chan struct{}, maxTweetDeliveries)
+	inboundHTTP     *http.Client
 	asContext       = []string{"https://www.w3.org/ns/activitystreams"}
 	asSecContext    = []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"}
 )
@@ -112,29 +91,18 @@ func InitActivityPub() error {
 		CheckRedirect: disallowRedirects,
 	}
 
-	inboundClient = &apClient{hc: &http.Client{
+	inboundHTTP = &http.Client{
 		Transport:     safeTransport,
 		Timeout:       inboxVerifyTimeout,
 		CheckRedirect: disallowRedirects,
-	}}
-	// Create a fresh verifier per request because go-ap/auth's RFC 9421 verifier
-	// stores the resolved actor on a mutable field of its key loader.
-	inboundVerifier = actorVerifierFunc(func(r *http.Request) (vocab.Actor, error) {
-		ctx, cancel := context.WithTimeout(r.Context(), inboxVerifyTimeout)
-		defer cancel()
-		keyIDs, _ := r.Context().Value(inboxKeyIDsCtxKey{}).([]string)
-		vc := newVerifyAPClient(ctx, inboundClient, keyIDs)
-		return auth.HTTPSignature(auth.WithClient(vc)).Verify(r)
-	})
+	}
 
 	return nil
 }
 
 /////////////// LISTENER-TRIGGERED:
 
-// post2Fedi fans a new tweet out to every follower's inbox, one goroutine
-// per inbox. A slow or dead inbox delays (at most) that one delivery; it
-// cannot hold up the others.
+// post2Fedi fans out a tweet using delivery slots shared across tweets.
 func post2Fedi(ctx context.Context, tw Tweet) {
 	log.Printf("Fedi got Tweet ID=%d message=%s", tw.ID, tw.Message)
 	create := wrapCreate(tw)
@@ -143,34 +111,41 @@ func post2Fedi(ctx context.Context, tw Tweet) {
 		log.Printf("Fedi marshal error: %v", err)
 		return
 	}
-	rows, err := xx.DB.Query("select distinct inbox from followers where inbox is not null and inbox <> '' order by inbox")
+	rows, err := xx.DB.QueryContext(ctx, "select distinct inbox from followers where inbox is not null and inbox <> ''")
 	if err != nil {
 		log.Printf("Fedi error getting followers: %v", err)
 		return
 	}
-	defer rows.Close()
-	var wg sync.WaitGroup
+	var inboxes []string
 	for rows.Next() {
 		var inbox string
 		if err := rows.Scan(&inbox); err != nil {
 			log.Printf("Fedi error reading inbox: %v", err)
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := signedPost(ctx, inbox, body); err != nil {
-				log.Printf("Fedi FAILED to %s: %v", inbox, err)
-			} else {
-				log.Printf("Fedi DONE to %s", inbox)
-			}
-		}()
-	}
-	if err := rows.Err(); err != nil {
-		log.Printf("Fedi error reading followers: %v", err)
+		inboxes = append(inboxes, inbox)
 	}
 	rows.Close()
-	wg.Wait()
+	if err := rows.Err(); err != nil {
+		log.Printf("Fedi error reading followers: %v", err)
+		return
+	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for _, inbox := range inboxes {
+		select {
+		case tweetDeliveries <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		wg.Go(func() {
+			defer func() { <-tweetDeliveries }()
+			if err := signedPost(ctx, inbox, body); err != nil {
+				log.Printf("Fedi FAILED to %s: %v", inbox, err)
+			}
+		})
+	}
 }
 
 /////////////// HTTP HANDLERS: (function names start with ap)
@@ -206,23 +181,23 @@ func apOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/activity+json")
-	var count int
-	if err := xx.DB.QueryRow("select count(*) from tweets").Scan(&count); err != nil {
-		xx.Oops(w, fmt.Errorf("outbox count: %w", err))
-		return
-	}
 	if r.URL.Query().Get("page") != "true" {
+		var count uint
+		if err := xx.DB.QueryRowContext(r.Context(), "select count(*) from (select 1 from tweets where message is not null limit $1) recent", outboxPageSize).Scan(&count); err != nil {
+			xx.Oops(w, fmt.Errorf("outbox count: %w", err))
+			return
+		}
 		col := vocab.OrderedCollection{
 			Type:       vocab.OrderedCollectionType,
 			ID:         vocab.IRI(ActorOutbox),
-			TotalItems: uint(count),
+			TotalItems: count,
 			First:      vocab.IRI(ActorOutbox + "?page=true"),
 		}
 		data, _ := marshalAS(col)
 		w.Write(data)
 		return
 	}
-	rows, err := xx.DB.Query("select id, time, message from tweets order by time desc")
+	rows, err := xx.DB.QueryContext(r.Context(), "select id, time, message from tweets where message is not null order by time desc, id desc limit $1", outboxPageSize)
 	if err != nil {
 		xx.Oops(w, fmt.Errorf("outbox query: %w", err))
 		return
@@ -284,7 +259,7 @@ func apPost1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var tw Tweet
-	err = xx.DB.QueryRow("select id, time, message from tweets where id = $1", id).Scan(&tw.ID, &tw.Time, &tw.Message)
+	err = xx.DB.QueryRowContext(r.Context(), "select id, time, message from tweets where id = $1 and message is not null", id).Scan(&tw.ID, &tw.Time, &tw.Message)
 	if err == sql.ErrNoRows {
 		http.NotFound(w, r)
 		return
@@ -311,7 +286,7 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if inboundVerifier == nil {
+	if inboundHTTP == nil {
 		http.Error(w, "inbox server misconfig", 500)
 		return
 	}
@@ -329,59 +304,12 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Ignore spoofable proxy headers and pin verification to our canonical inbox host/scheme.
-	// go-ap/auth otherwise overrides r.Host from X-Forwarded-Host and scheme from X-Forwarded-Proto.
-	r.Header.Del("X-Forwarded-Host")
-	r.Header.Del("X-Forwarded-Proto")
-	r.Host = inboxHost
-	r.Header.Set("Host", inboxHost)
-	if r.URL != nil {
-		u := *r.URL
-		u.Scheme = "https"
-		u.Host = inboxHost
-		r.URL = &u
-	}
-
-	keyIDs, err := validateInboxSignatureRequest(r, body)
-	if err != nil || len(keyIDs) == 0 {
-		http.Error(w, "inbox signature verification failed", 401)
-		return
-	}
-	for _, keyID := range keyIDs {
-		if _, err := validateRemoteURL(keyID); err != nil {
-			http.Error(w, "inbox signature key invalid", 401)
-			return
-		}
-		if !sameOrigin(keyID, keyIDs[0]) {
-			http.Error(w, "inbox signature key origin mismatch", 401)
-			return
-		}
-	}
-
-	// Replace body so the RFC 9421 verifier can read it for Content-Digest verification.
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.GetBody = nil
-
-	verifyReq := r.WithContext(context.WithValue(r.Context(), inboxKeyIDsCtxKey{}, keyIDs))
-
-	// ── Verify inbound request using go-ap/auth (HTTP Signatures) ──
-	remoteActor, err := inboundVerifier.Verify(verifyReq)
-	if err != nil || remoteActor.ID == vocab.PublicNS {
-		http.Error(w, "inbox signature verification failed", 401)
+	remoteActor, err := verifyInbox(r, body)
+	if err != nil {
+		http.Error(w, "inbox signature verification failed", http.StatusUnauthorized)
 		return
 	}
 	actorURL := remoteActor.ID.String()
-	if _, err := validateRemoteURL(actorURL); err != nil {
-		http.Error(w, "inbox actor url invalid", 401)
-		return
-	}
-
-	for _, keyID := range keyIDs {
-		if !sameOrigin(keyID, actorURL) {
-			http.Error(w, "inbox signature key origin mismatch", 401)
-			return
-		}
-	}
 
 	it, err := vocab.UnmarshalJSON(body)
 	if err != nil {
@@ -389,11 +317,8 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var act *vocab.Activity
-	if err := vocab.OnActivity(it, func(a *vocab.Activity) error {
-		act = a
-		return nil
-	}); err != nil || act == nil {
+	act, err := vocab.ToActivity(it)
+	if err != nil || act == nil {
 		http.Error(w, "not an activity", 400)
 		return
 	}
@@ -410,23 +335,7 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Signature verification already loaded the actor (with its inbox)
-		// from the remote, so only fetch the document when the inbox is
-		// missing from what we have.
 		remoteInbox := itemToString(remoteActor.Inbox)
-		if remoteInbox == "" {
-			a, err := fetchActorContext(r.Context(), actorURL)
-			if err != nil {
-				http.Error(w, "cannot fetch actor", http.StatusBadGateway)
-				return
-			}
-			if a.ID.String() != actorURL {
-				http.Error(w, "actor id mismatch", http.StatusBadGateway)
-				return
-			}
-			remoteInbox = itemToString(a.Inbox)
-		}
-
 		if _, err := validateRemoteURL(remoteInbox); err != nil || !sameOrigin(remoteInbox, actorURL) {
 			http.Error(w, "invalid remote inbox", http.StatusBadRequest)
 			return
@@ -442,121 +351,122 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Build Accept activity using the ID of the Follow, rather than the raw interface
-		followID := act.ID // from the parsed Follow activity
 		accept := vocab.Activity{
 			Type:      vocab.AcceptType,
 			ID:        vocab.IRI(fmt.Sprintf("%s/activities/accept/%d", ActorID, time.Now().UnixNano())),
 			Actor:     vocab.IRI(ActorID),
-			Object:    vocab.IRI(followID),                       // IMPORTANT: reference the Follow by ID
-			To:        vocab.ItemCollection{vocab.IRI(actorURL)}, // Explicitly addressed
+			Object:    vocab.IRI(act.ID),
+			To:        vocab.ItemCollection{vocab.IRI(actorURL)},
 			Published: time.Now().UTC(),
 		}
-		// Marshal as JSON-LD with @context
 		acceptJSON, err := marshalASSec(accept)
 		if err != nil {
 			log.Printf("follow:accept marshal error: %v", err)
 		} else if err := signedPost(appCtx, remoteInbox, acceptJSON); err != nil {
-			log.Printf("SENT follow:accept to %s: %v", remoteInbox, err)
+			log.Printf("follow:accept to %s failed: %v", remoteInbox, err)
 		}
 		w.WriteHeader(http.StatusAccepted)
 
 	case act.Match(vocab.UndoType):
-		var wasFollow bool
-		var badTarget bool
-		var actorMismatch bool
-		_ = vocab.OnActivity(act.Object, func(a *vocab.Activity) error {
-			if a.Match(vocab.FollowType) {
-				if !vocab.IsNil(a.Actor) && !itemRefEquals(a.Actor, actorURL) {
-					actorMismatch = true
-					return nil
-				}
-				if !itemRefEquals(a.Object, ActorID) {
-					badTarget = true
-					return nil
-				}
-				wasFollow = true
-			}
-			return nil
-		})
-		if actorMismatch {
+		follow, err := vocab.ToActivity(act.Object)
+		if err != nil || follow == nil || !follow.Match(vocab.FollowType) {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if !vocab.IsNil(follow.Actor) && !itemRefEquals(follow.Actor, actorURL) {
 			http.Error(w, "undo follow actor mismatch", http.StatusForbidden)
 			return
 		}
-		if badTarget {
+		if !itemRefEquals(follow.Object, ActorID) {
 			http.Error(w, "undo follow target mismatch", http.StatusBadRequest)
 			return
 		}
-		if wasFollow {
-			if _, err := xx.DB.Exec("delete from followers where actor = $1", actorURL); err != nil {
-				xx.Oops(w, fmt.Errorf("delete follower %s: %w", actorURL, err))
-				return
-			}
+		if _, err := xx.DB.ExecContext(r.Context(), "delete from followers where actor = $1", actorURL); err != nil {
+			xx.Oops(w, fmt.Errorf("delete follower %s: %w", actorURL, err))
+			return
 		}
 		w.WriteHeader(http.StatusOK)
 
 	case act.Match(vocab.CreateType):
-		var note *vocab.Object
-		if err := vocab.OnObject(act.Object, func(o *vocab.Object) error {
-			note = o
-			return nil
-		}); err != nil || note == nil {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if !vocab.IsNil(note.AttributedTo) && !itemRefEquals(note.AttributedTo, actorURL) {
-			http.Error(w, "note attribution mismatch", http.StatusForbidden)
-			return
-		}
-		if note.Match(vocab.NoteType) && mentionsMe(note) {
-			if !itemRefEquals(note.AttributedTo, actorURL) {
-				http.Error(w, "note attribution mismatch", http.StatusForbidden)
-				return
-			}
-			noteID := itemToString(note)
-			if noteID == "" {
-				http.Error(w, "note id missing", http.StatusBadRequest)
-				return
-			}
-			if !sameOrigin(noteID, actorURL) {
-				http.Error(w, "note id origin mismatch", http.StatusForbidden)
-				return
-			}
-			content := cleanMentionContent(vocab.ContentOf(*note))
-			if content == "" {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			var refsID *int
-			if inReplyTo := itemToString(note.InReplyTo); inReplyTo != "" {
-				refsID = matchPostID(inReplyTo)
-			}
-			// Bound the table, and treat replayed note ids as already seen.
-			res, err := xx.DB.Exec(
-				"insert into mentions (refs_id, userid, message, apub) select $1, $2, $3, $4 where (select count(*) from mentions) < $5 on conflict (apub) do nothing",
-				refsID, actorURL, content, noteID, maxMentions,
-			)
-			if err != nil {
-				xx.Oops(w, fmt.Errorf("save mention %s: %w", noteID, err))
-				return
-			}
-			if n, err := res.RowsAffected(); err == nil && n == 0 {
-				var exists bool
-				if err := xx.DB.QueryRow("select exists(select 1 from mentions where apub = $1)", noteID).Scan(&exists); err != nil {
-					xx.Oops(w, fmt.Errorf("check mention %s: %w", noteID, err))
-					return
-				}
-				if !exists {
-					http.Error(w, "mentions limit reached", http.StatusServiceUnavailable)
-					return
-				}
-			}
-		}
-		w.WriteHeader(http.StatusOK)
+		apCreate(w, r, act, actorURL)
 
 	default:
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+func apCreate(w http.ResponseWriter, r *http.Request, act *vocab.Activity, actorURL string) {
+	note, err := vocab.ToObject(act.Object)
+	if err != nil || note == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if !vocab.IsNil(note.AttributedTo) && !itemRefEquals(note.AttributedTo, actorURL) {
+		http.Error(w, "note attribution mismatch", http.StatusForbidden)
+		return
+	}
+	if !note.Match(vocab.NoteType) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	ctx := r.Context()
+	refsID := matchPostID(itemToString(note.InReplyTo))
+	if refsID != nil {
+		var exists bool
+		err := xx.DB.QueryRowContext(ctx, "select exists(select 1 from tweets where id = $1 and message is not null)", *refsID).Scan(&exists)
+		if err != nil {
+			xx.Oops(w, fmt.Errorf("check reply target %d: %w", *refsID, err))
+			return
+		}
+		if !exists {
+			refsID = nil
+		}
+	}
+	if refsID == nil && !mentionsMe(note) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if !itemRefEquals(note.AttributedTo, actorURL) {
+		http.Error(w, "note attribution mismatch", http.StatusForbidden)
+		return
+	}
+	noteID := itemToString(note)
+	if noteID == "" {
+		http.Error(w, "note id missing", http.StatusBadRequest)
+		return
+	}
+	if !sameOrigin(noteID, actorURL) {
+		http.Error(w, "note id origin mismatch", http.StatusForbidden)
+		return
+	}
+	content := cleanMentionContent(vocab.ContentOf(*note))
+	if content == "" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Bound the table, and treat replayed note ids as already seen.
+	res, err := xx.DB.ExecContext(ctx,
+		"insert into mentions (refs_id, userid, message, apub) select $1, $2, $3, $4 where (select count(*) from mentions) < $5 on conflict (apub) do nothing",
+		refsID, actorURL, content, noteID, maxMentions,
+	)
+	if err != nil {
+		xx.Oops(w, fmt.Errorf("save mention %s: %w", noteID, err))
+		return
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		var exists bool
+		if err := xx.DB.QueryRowContext(ctx, "select exists(select 1 from mentions where apub = $1)", noteID).Scan(&exists); err != nil {
+			xx.Oops(w, fmt.Errorf("check mention %s: %w", noteID, err))
+			return
+		}
+		if !exists {
+			http.Error(w, "mentions limit reached", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 ///////////// HELPERS:
@@ -568,7 +478,6 @@ func wantsJSON(r *http.Request) bool {
 }
 
 var linkRe = regexp.MustCompile(`(https?://(\S+))`)
-var postIDRe = regexp.MustCompile(`^https://sive\.rs/d/posts/(\d+)$`)
 
 func noteObject(tw Tweet) vocab.Object {
 	id := vocab.IRI(fmt.Sprintf("%s%d", PostBase, tw.ID))
@@ -605,38 +514,6 @@ func wrapCreate(tw Tweet) vocab.Activity {
 	}
 }
 
-func signedPost(ctx context.Context, inboxURL string, body []byte) error {
-	req, err := http.NewRequestWithContext(ctx, "POST", inboxURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/activity+json")
-	req.Header.Set("Accept", "application/activity+json")
-
-	sum := sha256.Sum256(body)
-	req.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(sum[:]))
-	req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
-	req.Host = req.URL.Host
-	req.Header.Set("Host", req.URL.Host)
-
-	headersToSign := []string{"(request-target)", "host", "date", "digest"}
-	signer := httpsig.NewSigner(KeyID, apubPrivateKey, httpsig.RSASHA256, headersToSign)
-	if err := signer.Sign(req); err != nil {
-		return fmt.Errorf("failed to sign request: %w", err)
-	}
-
-	resp, err := outboundHTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return fmt.Errorf("deliver %s: status %d: %s", inboxURL, resp.StatusCode, strings.TrimSpace(string(b)))
-	}
-	return nil
-}
-
 func marshalWithContext(ctx any, v any) ([]byte, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -658,58 +535,6 @@ func marshalAS(v any) ([]byte, error) {
 
 func marshalASSec(v any) ([]byte, error) {
 	return marshalWithContext(asSecContext, v)
-}
-
-func (c *apClient) Do(req *http.Request) (*http.Response, error) {
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	return limitResponseBody(resp, maxRemoteBodyBytes), nil
-}
-
-func (c *apClient) LoadIRI(iri vocab.IRI) (vocab.Item, error) {
-	return c.CtxLoadIRI(context.Background(), iri)
-}
-
-func (c *apClient) CtxGet(ctx context.Context, rawURL string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/activity+json")
-	resp, err := c.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	return resp, nil
-}
-
-func (c *apClient) CtxLoadIRI(ctx context.Context, iri vocab.IRI) (vocab.Item, error) {
-	resp, err := c.CtxGet(ctx, iri.String())
-	if err != nil {
-		return nil, err
-	}
-	if resp == nil {
-		return nil, fmt.Errorf("nil response loading %s", iri)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return nil, fmt.Errorf("load %s: status %d: %s", iri, resp.StatusCode, strings.TrimSpace(string(b)))
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBodyBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxRemoteBodyBytes {
-		return nil, fmt.Errorf("load %s: response too large", iri)
-	}
-	it, err := vocab.UnmarshalJSON(b)
-	if err != nil {
-		return nil, err
-	}
-	return it, nil
 }
 
 func itemToString(it vocab.Item) string {
@@ -744,46 +569,6 @@ func itemToString(it vocab.Item) string {
 
 func itemRefEquals(it vocab.Item, want string) bool {
 	return itemToString(it) == want
-}
-
-func fetchActorContext(parent context.Context, actorURL string) (*vocab.Actor, error) {
-	ctx, cancel := context.WithTimeout(parent, inboxVerifyTimeout)
-	defer cancel()
-
-	resp, err := inboundClient.CtxGet(ctx, actorURL)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch %s: status %d", actorURL, resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBodyBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxRemoteBodyBytes {
-		return nil, fmt.Errorf("fetch %s: response too large", actorURL)
-	}
-
-	it, err := vocab.UnmarshalJSON(body)
-	if err != nil {
-		return nil, err
-	}
-
-	var act *vocab.Actor
-	if err := vocab.OnActor(it, func(a *vocab.Actor) error {
-		act = a
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if act == nil {
-		return nil, fmt.Errorf("actor %s: not an actor", actorURL)
-	}
-	return act, nil
 }
 
 var tagRe = regexp.MustCompile(`(?s)<[^>]*>`)
@@ -841,227 +626,6 @@ func mentionsMe(note *vocab.Object) bool {
 	return itemRefEquals(note.Tag, me)
 }
 
-func validateInboxSignatureRequest(r *http.Request, body []byte) ([]string, error) {
-	if len(r.Header.Values("Signature-Input")) > 0 {
-		if r.Header.Get("Signature-Input") == "" {
-			return nil, fmt.Errorf("empty Signature-Input header")
-		}
-		return validateRFCSignatureRequest(r)
-	}
-	return validateDraftSignatureRequest(r, body)
-}
-
-func validateDraftSignatureRequest(r *http.Request, body []byte) ([]string, error) {
-	sigVals := r.Header.Values("Signature")
-	authVals := r.Header.Values("Authorization")
-
-	var raw string
-	switch {
-	case len(sigVals) > 0:
-		if len(sigVals) != 1 || sigVals[0] == "" {
-			return nil, fmt.Errorf("invalid Signature header")
-		}
-		for _, a := range authVals {
-			if strings.Contains(a, "keyId") || strings.Contains(a, "headers") || strings.Contains(a, "signature") {
-				return nil, fmt.Errorf("conflicting Signature and Authorization headers")
-			}
-		}
-		raw = sigVals[0]
-	case len(authVals) > 0:
-		if len(authVals) != 1 || !strings.HasPrefix(authVals[0], "Signature ") {
-			return nil, fmt.Errorf("invalid Authorization header")
-		}
-		raw = strings.TrimPrefix(authVals[0], "Signature ")
-	default:
-		return nil, fmt.Errorf("missing signature header")
-	}
-
-	var (
-		keyID      string
-		signedHdrs map[string]bool
-		seenKeyID  bool
-		seenHdrs   bool
-		seenSig    bool
-	)
-	for part := range strings.SplitSeq(raw, ",") {
-		k, v, ok := strings.Cut(part, "=")
-		if !ok {
-			return nil, fmt.Errorf("malformed signature parameter")
-		}
-		// go-fed/httpsig matches exact untrimmed keys and silently falls back to
-		// ["date"] if "headers" has surrounding whitespace; reject any mismatch.
-		if strings.TrimSpace(k) != k {
-			return nil, fmt.Errorf("unexpected whitespace in signature parameter key")
-		}
-		v = strings.Trim(v, `"`)
-		switch k {
-		case "keyId":
-			if seenKeyID || v == "" {
-				return nil, fmt.Errorf("invalid keyId parameter")
-			}
-			seenKeyID = true
-			keyID = v
-		case "headers":
-			if seenHdrs || v == "" {
-				return nil, fmt.Errorf("invalid headers parameter")
-			}
-			seenHdrs = true
-			signedHdrs = make(map[string]bool)
-			for h := range strings.SplitSeq(v, " ") {
-				if h != "" {
-					signedHdrs[strings.ToLower(h)] = true
-				}
-			}
-		case "signature":
-			if seenSig || v == "" {
-				return nil, fmt.Errorf("invalid signature parameter")
-			}
-			seenSig = true
-		}
-	}
-	if !seenKeyID || !seenHdrs || !seenSig {
-		return nil, fmt.Errorf("missing required signature parameters")
-	}
-
-	for _, reqHdr := range []string{"(request-target)", "host", "date", "digest"} {
-		if !signedHdrs[reqHdr] {
-			return nil, fmt.Errorf("missing required signed header %q", reqHdr)
-		}
-	}
-
-	if err := verifyFreshDate(r.Header); err != nil {
-		return nil, err
-	}
-	if err := verifyDraftDigest(r.Header, body); err != nil {
-		return nil, err
-	}
-	return []string{keyID}, nil
-}
-
-func validateRFCSignatureRequest(r *http.Request) ([]string, error) {
-	dict, err := httpsfv.UnmarshalDictionary(r.Header.Values("Signature-Input"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid Signature-Input: %w", err)
-	}
-	names := dict.Names()
-	if len(names) == 0 {
-		return nil, fmt.Errorf("empty Signature-Input dictionary")
-	}
-	if len(names) > maxRFCSignatureLabels {
-		return nil, fmt.Errorf("too many signatures in Signature-Input (%d > %d)", len(names), maxRFCSignatureLabels)
-	}
-
-	var keyIDs []string
-	for _, label := range names {
-		member, _ := dict.Get(label)
-		list, ok := member.(httpsfv.InnerList)
-		if !ok || list.Params == nil {
-			return nil, fmt.Errorf("invalid Signature-Input member %q", label)
-		}
-
-		rawKeyID, ok := list.Params.Get("keyid")
-		keyID, isStr := rawKeyID.(string)
-		if !ok || !isStr || keyID == "" {
-			return nil, fmt.Errorf("missing keyid in Signature-Input %q", label)
-		}
-		keyIDs = append(keyIDs, keyID)
-
-		covered := make(map[string]bool, len(list.Items))
-		for _, item := range list.Items {
-			name, ok := item.Value.(string)
-			if !ok {
-				return nil, fmt.Errorf("invalid component identifier in Signature-Input %q", label)
-			}
-			if item.Params != nil {
-				if _, hasReq := item.Params.Get("req"); hasReq {
-					return nil, fmt.Errorf("unexpected req parameter on %q", name)
-				}
-				if _, hasKey := item.Params.Get("key"); hasKey {
-					continue
-				}
-			}
-			covered[name] = true
-		}
-
-		// Require body digest, method, host/authority, and path coverage.
-		if !covered["content-digest"] {
-			return nil, fmt.Errorf("Signature-Input %q must cover content-digest", label)
-		}
-		if !covered["@method"] {
-			return nil, fmt.Errorf("Signature-Input %q must cover @method", label)
-		}
-		if !covered["@authority"] && !covered["@target-uri"] && !covered["host"] {
-			return nil, fmt.Errorf("Signature-Input %q must cover authority or host", label)
-		}
-		if !covered["@path"] && !covered["@target-uri"] && !covered["@request-target"] {
-			return nil, fmt.Errorf("Signature-Input %q must cover path or target", label)
-		}
-
-		if rawCreated, hasCreated := list.Params.Get("created"); hasCreated {
-			created, ok := rawCreated.(int64)
-			if !ok {
-				return nil, fmt.Errorf("invalid created parameter in Signature-Input %q", label)
-			}
-			diff := time.Since(time.Unix(created, 0))
-			if diff < -maxSignatureSkew || diff > maxSignatureSkew {
-				return nil, fmt.Errorf("Signature-Input %q created outside allowed window", label)
-			}
-		} else {
-			if !covered["date"] {
-				return nil, fmt.Errorf("Signature-Input %q must include created or cover date", label)
-			}
-			if err := verifyFreshDate(r.Header); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return keyIDs, nil
-}
-
-func verifyFreshDate(h http.Header) error {
-	vals := h.Values("Date")
-	if len(vals) != 1 {
-		return fmt.Errorf("missing or multiple Date headers")
-	}
-	t, err := http.ParseTime(vals[0])
-	if err != nil {
-		return fmt.Errorf("invalid Date header: %w", err)
-	}
-	diff := time.Since(t)
-	if diff < -maxSignatureSkew || diff > maxSignatureSkew {
-		return fmt.Errorf("Date header outside allowed window")
-	}
-	return nil
-}
-
-func verifyDraftDigest(h http.Header, body []byte) error {
-	vals := h.Values("Digest")
-	if len(vals) == 0 {
-		return fmt.Errorf("missing Digest header")
-	}
-	want := sha256.Sum256(body)
-	foundSHA256 := false
-	for _, hdr := range vals {
-		for entry := range strings.SplitSeq(hdr, ",") {
-			alg, val, ok := strings.Cut(strings.TrimSpace(entry), "=")
-			if !ok {
-				return fmt.Errorf("malformed Digest entry")
-			}
-			if strings.EqualFold(strings.TrimSpace(alg), "SHA-256") {
-				got, err := base64.StdEncoding.DecodeString(strings.TrimSpace(val))
-				if err != nil || subtle.ConstantTimeCompare(got, want[:]) != 1 {
-					return fmt.Errorf("SHA-256 Digest mismatch")
-				}
-				foundSHA256 = true
-			}
-		}
-	}
-	if !foundSHA256 {
-		return fmt.Errorf("missing SHA-256 Digest")
-	}
-	return nil
-}
-
 // saveFollower adds or refreshes a follower. It reports limited when the
 // table already holds maxFollowers and this actor isn't one of them.
 func saveFollower(actorURL, inbox string) (limited bool, err error) {
@@ -1084,354 +648,17 @@ func saveFollower(actorURL, inbox string) (limited bool, err error) {
 	return false, nil
 }
 
-func urlOrigin(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "" {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	port := u.Port()
-	if port == "" {
-		switch scheme {
-		case "https":
-			port = "443"
-		case "http":
-			port = "80"
-		}
-	}
-	return scheme + "://" + net.JoinHostPort(host, port)
-}
-
-func sameOrigin(a, b string) bool {
-	oa := urlOrigin(a)
-	ob := urlOrigin(b)
-	return oa != "" && oa == ob
-}
-
-var blockedIPPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
-	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 shared address space (CGNAT)
-	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
-	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
-	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
-	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved
-	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
-	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
-	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
-	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 deprecated site-local
-}
-
-func isPublicIP(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
-		return false
-	}
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	for _, pfx := range blockedIPPrefixes {
-		if pfx.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
-
-var localPublicHosts = []string{
-	inboxHost,
-	"nownownow.com",
-	"sivers.org",
-}
-
-// Collected at init before OpenBSD pledge() restricts interface enumeration.
-var localPublicIPs = collectLocalPublicIPs()
-
-func collectLocalPublicIPs() map[netip.Addr]struct{} {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
+// matchPostID recognizes the exact URL we publish for a tweet.
+func matchPostID(rawURL string) *int {
+	suffix, ok := strings.CutPrefix(rawURL, PostBase)
+	if !ok {
 		return nil
 	}
-	res := make(map[netip.Addr]struct{})
-	for _, a := range addrs {
-		var ip net.IP
-		switch v := a.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		}
-		if ip == nil {
-			continue
-		}
-		if addr, ok := netip.AddrFromSlice(ip); ok {
-			addr = addr.Unmap()
-			if isPublicIP(addr) {
-				res[addr] = struct{}{}
-			}
-		}
-	}
-	return res
-}
-
-func isAllowedRemoteIP(ip netip.Addr) bool {
-	if !isPublicIP(ip) {
-		return false
-	}
-	_, isLocal := localPublicIPs[ip.Unmap()]
-	return !isLocal
-}
-
-func isBlockedHostname(host string) bool {
-	h := strings.TrimRight(strings.ToLower(host), ".")
-	if h == "" || h == "localhost" ||
-		strings.HasSuffix(h, ".localhost") ||
-		strings.HasSuffix(h, ".local") ||
-		strings.HasSuffix(h, ".internal") {
-		return true
-	}
-	for _, localHost := range localPublicHosts {
-		if h == localHost || strings.HasSuffix(h, "."+localHost) {
-			return true
-		}
-	}
-	return false
-}
-
-func validateRemoteURL(rawURL string) (*url.URL, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse url: %w", err)
-	}
-	if !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("scheme %q is not https", u.Scheme)
-	}
-	if u.Opaque != "" {
-		return nil, fmt.Errorf("opaque url not allowed")
-	}
-	if u.User != nil {
-		return nil, fmt.Errorf("userinfo not allowed in url")
-	}
-	host := u.Hostname()
-	if host == "" {
-		return nil, fmt.Errorf("missing host")
-	}
-	if p := u.Port(); p != "" && p != "443" {
-		return nil, fmt.Errorf("port %q not allowed", p)
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !isAllowedRemoteIP(ip) {
-			return nil, fmt.Errorf("IP %s not allowed", ip)
-		}
-		return u, nil
-	}
-	if isBlockedHostname(host) {
-		return nil, fmt.Errorf("host %q not allowed", host)
-	}
-	return u, nil
-}
-
-type netIPResolver interface {
-	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
-}
-
-var errResponseBodyTooLarge = errors.New("remote response body too large")
-
-type limitedReadCloser struct {
-	rc        io.ReadCloser
-	remaining int64
-}
-
-func (l *limitedReadCloser) Read(p []byte) (int, error) {
-	if l.remaining <= 0 {
-		var probe [1]byte
-		n, err := l.rc.Read(probe[:])
-		if n > 0 {
-			return 0, errResponseBodyTooLarge
-		}
-		if err == nil {
-			return 0, nil
-		}
-		return 0, err
-	}
-	if int64(len(p)) > l.remaining {
-		p = p[:l.remaining]
-	}
-	n, err := l.rc.Read(p)
-	l.remaining -= int64(n)
-	return n, err
-}
-
-func (l *limitedReadCloser) Close() error {
-	return l.rc.Close()
-}
-
-func limitResponseBody(resp *http.Response, limit int64) *http.Response {
-	if resp == nil || resp.Body == nil {
-		return resp
-	}
-	if _, ok := resp.Body.(*limitedReadCloser); !ok {
-		resp.Body = &limitedReadCloser{rc: resp.Body, remaining: limit}
-	}
-	return resp
-}
-
-type safeRoundTripper struct {
-	base http.RoundTripper
-}
-
-func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL == nil {
-		return nil, fmt.Errorf("missing request url")
-	}
-	if _, err := validateRemoteURL(req.URL.String()); err != nil {
-		return nil, err
-	}
-	resp, err := rt.base.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	return limitResponseBody(resp, maxRemoteBodyBytes), nil
-}
-
-func disallowRedirects(_ *http.Request, _ []*http.Request) error {
-	return fmt.Errorf("redirects are not allowed")
-}
-
-func safeDialContext(dialer *net.Dialer, resolver netIPResolver) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
-		}
-		if port != "443" {
-			return nil, fmt.Errorf("blocked connection to non-443 port %q", port)
-		}
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if !isAllowedRemoteIP(ip) {
-				return nil, fmt.Errorf("blocked connection to disallowed IP %s", ip)
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		}
-		if isBlockedHostname(host) {
-			return nil, fmt.Errorf("blocked connection to host %q", host)
-		}
-		ips, err := resolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("no IP addresses resolved for host %q", host)
-		}
-		for _, ip := range ips {
-			if !isAllowedRemoteIP(ip) {
-				return nil, fmt.Errorf("blocked connection to host %q resolving to disallowed IP %s", host, ip)
-			}
-		}
-		var lastErr error
-		for _, ip := range ips {
-			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
-		}
-		return nil, lastErr
-	}
-}
-
-func newSafeTransport(resolver netIPResolver) http.RoundTripper {
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.Proxy = nil
-	base.DialContext = safeDialContext(dialer, resolver)
-	return &safeRoundTripper{base: base}
-}
-
-type verifyAPClient struct {
-	base          *apClient
-	ctx           context.Context
-	allowedOrigin string
-
-	mu         sync.Mutex
-	lastOrigin string
-}
-
-func newVerifyAPClient(ctx context.Context, base *apClient, keyIDs []string) *verifyAPClient {
-	allowedOrigin := ""
-	if len(keyIDs) > 0 {
-		allowedOrigin = urlOrigin(keyIDs[0])
-	}
-	return &verifyAPClient{
-		base:          base,
-		ctx:           ctx,
-		allowedOrigin: allowedOrigin,
-	}
-}
-
-func (c *verifyAPClient) Do(req *http.Request) (*http.Response, error) {
-	if c.base == nil {
-		return nil, fmt.Errorf("missing inbound client")
-	}
-	if req == nil || req.URL == nil {
-		return nil, fmt.Errorf("missing request url")
-	}
-	rawURL := req.URL.String()
-	origin := urlOrigin(rawURL)
-	if origin == "" {
-		return nil, fmt.Errorf("invalid origin for %q", rawURL)
-	}
-	if c.allowedOrigin != "" && origin != c.allowedOrigin {
-		return nil, fmt.Errorf("key fetch origin %q does not match allowed origin %q", origin, c.allowedOrigin)
-	}
-	c.mu.Lock()
-	c.lastOrigin = origin
-	c.mu.Unlock()
-
-	return c.base.Do(req.Clone(c.ctx))
-}
-
-func (c *verifyAPClient) CtxLoadIRI(_ context.Context, iri vocab.IRI) (vocab.Item, error) {
-	if c.base == nil {
-		return nil, fmt.Errorf("missing inbound client")
-	}
-	rawURL := iri.String()
-	c.mu.Lock()
-	expectedOrigin := c.lastOrigin
-	c.mu.Unlock()
-	if expectedOrigin == "" {
-		expectedOrigin = c.allowedOrigin
-	}
-	if expectedOrigin == "" || urlOrigin(rawURL) != expectedOrigin {
-		return nil, fmt.Errorf("cross-origin key owner %q does not match key origin %q", rawURL, expectedOrigin)
-	}
-	return c.base.CtxLoadIRI(c.ctx, iri)
-}
-
-// matchPostID extracts a tweet ID from an exact https://sive.rs/d/posts/{id} URL.
-func matchPostID(url string) *int {
-	m := postIDRe.FindStringSubmatch(url)
-	if m == nil {
+	n, err := strconv.ParseInt(suffix, 10, 32)
+	if err != nil || strconv.FormatInt(n, 10) != suffix {
 		return nil
 	}
-	id, err := strconv.Atoi(m[1])
-	if err != nil {
-		return nil
-	}
+	id := int(n)
 	return &id
 }
 
