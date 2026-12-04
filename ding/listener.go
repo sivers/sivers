@@ -60,7 +60,7 @@ func mysite() {
 }
 
 // PostgreSQL LISTEN for NOTIFY channels that need to be named in 2 places, below:
-func listener(ctx context.Context, stop <-chan struct{}) {
+func listener(ctx context.Context) {
 	var jobs sync.WaitGroup
 	defer jobs.Wait()
 	lq := pq.NewListener(xx.DSN,
@@ -152,7 +152,7 @@ func listener(ctx context.Context, stop <-chan struct{}) {
 		case <-time.After(90 * time.Second):
 			jobs.Go(func() { _ = lq.Ping() })
 
-		case <-stop:
+		case <-ctx.Done():
 			// STOP LISTENING
 			for _, channel := range channels {
 				_ = lq.Unlisten(channel)

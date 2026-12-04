@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -56,15 +57,16 @@ func main() {
 		log.Fatalf("pledge: %v", err)
 	}
 
-	stop := make(chan struct{})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	listenerDone := make(chan struct{})
 	go func() {
-		listener(appCtx, stop)
+		listener(ctx)
 		close(listenerDone)
 	}()
 
 	mux := router()
-	srv := newHTTPServer(mux)
+	srv := newHTTPServer(ctx, mux)
 	go func() {
 		log.Printf("ding server starting on %s", srv.Addr)
 		err := srv.ListenAndServe()
@@ -74,15 +76,8 @@ func main() {
 		}
 	}()
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-	<-quit // block here until Ctrl-C or rcctl restart
-
+	<-ctx.Done()
 	log.Println("ding shutdown")
-	close(stop)
-	// Cancelling appCtx aborts in-flight outbound deliveries (including the
-	// fediverse fan-out), so a tarpitting inbox cannot hold shutdown open.
-	appCancel()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown: %v", err)
@@ -104,10 +99,11 @@ func main() {
 	log.Println("ding exit")
 }
 
-func newHTTPServer(handler http.Handler) *http.Server {
+func newHTTPServer(ctx context.Context, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              "127.0.0.1:2407",
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

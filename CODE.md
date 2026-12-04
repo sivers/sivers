@@ -23,25 +23,40 @@ Follow these conventions strictly when writing SQL, tests, or Go code.
 - **Tables** are defined in `tables.sql` in the top-level `public` schema. Production tables and data are never dropped.
 - **Functions, views, and triggers** live in schemas that map to directories:
   - `o/` — "omni" shared functions used across multiple apps (`clean_*`, `template`, `must_*`, `temp_*`, `email*`, `login`, `ipcc`, etc.)
-  - `ding/` — `NOTIFY` triggers (`NOTIFY.sql`), XML feed generators (`xml_*.sql`), and the `ding` network daemon (`*.go`)
+  - `ding/` — `NOTIFY` triggers (`NOTIFY.sql`), XML feed generators (`xml_*.sql` defining `ding.xml_*()`, read by the listener and written to disk on NOTIFY), and the `ding` network daemon (`*.go`)
   - `me/` — `sive.rs` static site generators and dynamic endpoints
   - `mynow/` — `my.nownownow.com` authenticated user portal
   - `nnn/` — `nownownow.com` static site generators and search/random endpoints
   - `st0re/` — shared store pricing, shipping, and invoice recalculation logic/triggers
   - `stork/` — storekeeper admin web app
-  - `peep/` — people and email admin web app (unfinished)
+  - `peep/` — people and email admin web app (unfinished; **not in `reset.sh`'s schema loop**, so its functions are never loaded — don't build on it)
 - **Stateless function reloading:** `reset.sh` drops and recreates each function schema (`drop schema if exists $schema cascade; create schema $schema`) and reloads `"$schema"/*.sql` on both `sivers` (live) and `siverstest` (test) with `set plpgsql.extra_warnings to 'all'`.
 
 ### File Naming Rules
 - **One function per file:** `<schema>/<function_name>.sql` defines `<schema>.<function_name>`.
   - *Exception 1 — Load-order dependencies:* Prefix filename with `0_` (e.g., `me/0_topics.sql` for `me.topics()`, `st0re/0_price.sql` for `st0re.price()`) so the shell glob `"$schema"/*.sql` in `reset.sh` loads it before functions in the same schema that call it.
   - *Exception 2 — Triggers:* Group triggers and their trigger functions in `TRIGGERS.sql` (`o/TRIGGERS.sql`, `st0re/TRIGGERS.sql`) or `ding/NOTIFY.sql`.
-  - *Exception 3 — Tightly coupled overloads/helpers:* Function overloads or private helpers used only by that file may share the file (e.g., `o/template.sql`, `o/temp_add.sql`, `o/temp_get.sql`, `o/mustkey.sql`).
+  - *Exception 3 — Tightly coupled overloads/helpers:* Function overloads or private helpers used only by that file may share the file (e.g., `o/template.sql` + `o/must_template.sql`, `o/temp_add.sql`, `o/temp_get.sql`).
 - **One test file per function file:** `<schema>/test/<function_name>.sql` contains the pgTAP tests for `<schema>/<function_name>.sql`.
 
 ---
 
 ## 3. PostgreSQL & PL/pgSQL Style
+
+### Function Naming Rule (word order: noun first, verb last)
+- **The rule:** a function name is `<subject><verb>`. The noun part (the subject, object, table, or model the function operates on) comes FIRST. The verb part comes LAST. The verb is always the final part of the name — it is never first, never in the middle.
+- **Correct — noun first, verb last:**
+  - `urladd` = subject `url` + verb `add`
+  - `urldel` = subject `url` + verb `del`
+  - `meet1del` = subject `meet1` + verb `del`
+  - `meet1set` = subject `meet1` + verb `set`
+  - `ap_follower_save` = subject `ap_follower` + verb `save`
+  - `ap_mention_save` = subject `ap_mention` + verb `save`
+- **Incorrect — verb first. Do not do this:**
+  - `save_follower` is WRONG. Correct: `ap_follower_save`.
+  - `save_mention` is WRONG. Correct: `ap_mention_save`.
+- **What this rule does NOT say:** the rule is about word ORDER only, not about separators or casing. The noun and verb may be joined without a separator (`urladd`) or with an underscore (`ap_follower_save`) — both are fine as long as the noun precedes the verb. Do not "fix" `urladd` into `url_add` or `ap_follower_save` into `apfollower_save`; either separator style is accepted, only the order is mandatory.
+- **Filenames follow the function name:** because `<schema>/<function_name>.sql` defines `<schema>.<function_name>` (see File Naming Rules above), the SQL filename uses this same order: `mynow/urladd.sql` defines `mynow.urladd`, `ding/ap_follower_save.sql` defines `ding.ap_follower_save`.
 
 ### Formatting & Syntax
 - **All SQL is lowercase:** Examples: `create function`, `returns`, `declare`, `begin`, `select`, `from`, `where`, `join`, `left join`, `insert into`, `values`, `update`, `set`, `$$ language plpgsql;`, `$$ language sql;`. Never write uppercase `SELECT`, `FROM`, `WHERE`, etc.
@@ -97,14 +112,17 @@ $$ language sql stable;
   - Use `language plpgsql` when procedural control flow (`if`, `loop`, `perform`, early `return`, `exception`) is needed.
   - Because `plpgsql.extra_warnings` is set to `'all'`, avoid unused variables or shadowed identifiers.
 
-### Common `o.*` Function Signatures
-- `o.template(_wrapcode text, _corecode text, _data jsonb, out html text)`
-- `o.template(_code text, _data jsonb, out html text)`
+### Common `o.*` Function Signatures (exact, as defined in `o/*.sql`)
+- `o.template(wrapcode varchar(32), corecode varchar(32), data jsonb) returns text`
+- `o.template(code varchar(32), data jsonb) returns text`
+- `o.must_template(template text, data jsonb) returns text`
 - `o.pid_from_cookie(_cookie text, out pid integer)`
-- `o.clean_name(_name text, out clean text)`
-- `o.clean_email(_email text, out clean text)`
-- `o.clean_url(_url text, out clean text)`
-- `o.config(_k text, out v text)`
+- `o.email_for(_pid integer, out email text)`
+- `o.clean_name(_name text, out name text)`
+- `o.clean_email(_email text, out email text)`
+- `o.clean_url(_url text, out url text)`
+- `o.clean_code(text) returns text`
+- `o.config(_key text) returns text`
 
 ### Web Function Contract (`head`, `body`)
 All HTTP-facing PostgreSQL functions return `(out head text, out body text)` and are converted to HTTP response by `xx.WebDB`:
@@ -156,6 +174,7 @@ All HTTP-facing PostgreSQL functions return `(out head text, out body text)` and
   person_id integer not null, -- references people(id) on delete cascade
   ```
   `scripts/table-refs.awk` parses `-- references ` comments to generate `alter table ... add foreign key ...` statements after data loads. Any extra comment after the reference must be separated by ` --` (e.g., `-- references people(id) on delete cascade -- null if new`).
+- **Random codes/strings:** `tables.sql` top defines `random_string(n)` and `unique_random(n, 'table', 'field')` (used by `people.lopass`); use them for any random-code column. Password hashing uses pgcrypto's `crypt`/`gen_salt`, also mapped at the top of `tables.sql`.
 - **NULL over empty strings:** Nullable text columns must be `null` rather than `''`. Tables enforce `check (length(col) > 0)`. When updating from user input, convert blank strings to `null` (or use `o.update_white` / `o.update_black`).
 - **Data cleaning helpers:** Always use `o.clean_name`, `o.clean_email`, `o.clean_url`, `o.clean_code`, and `o.clean4search` (which are also wired into `before insert or update` triggers in `o/TRIGGERS.sql`).
 
@@ -169,20 +188,18 @@ create function mynow.urls(kk char(32),
 declare
 	pid integer;
 begin
-	select logins.person_id into pid
-	from logins
-	where cookie = $1;
+	pid = mynow.auth($1);
 	if pid is null then
 		head = e'303\r\nLocation: /f';
-	else
-		body = o.template('mynow-wrap', 'mynow-urls', 
-			jsonb_build_object('urls', coalesce((select jsonb_agg(r) from (
-				select id, main, url
-				from urls where person_id = pid
-				order by main desc nulls last, id asc
-			) r), '[]'))
-		);
+		return;
 	end if;
+	body = o.template('mynow-wrap', 'mynow-urls', 
+		jsonb_build_object('urls', coalesce((select jsonb_agg(r) from (
+			select id, main, url
+			from urls where person_id = pid
+			order by main desc nulls last, id asc
+		) r), '[]'))
+	);
 end;
 $$ language plpgsql;
 ```
@@ -194,6 +211,7 @@ insert into templates (code, template) values ('mynow-wrap', '<html>{{{core}}}</
 insert into templates (code, template) values ('mynow-urls', '<ul>{{#urls}}<li>{{id}} {{#main}}<strong>{{/main}}{{url}}{{#main}}</strong>{{/main}}</li>{{/urls}}</ul>');
 insert into people (id, name) values (1, 'Person A');
 insert into people (id, name) values (2, 'Person B');
+insert into now_pages (person_id, long) values (1, 'https://a.com/now');
 insert into logins (cookie, person_id) values ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1);
 insert into urls (id, person_id, url, main) values (1, 1, 'https://x.com/a', false);
 insert into urls (id, person_id, url, main) values (2, 1, 'https://a.com/', true);
@@ -220,6 +238,7 @@ from mynow.urls('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
 ## 4. pgTAP Testing Conventions (`*/test/*.sql`)
 
 - **Run a single test file:** `scripts/tap <schema>/test/<file>.sql` (or `tap <file>.sql` if `scripts/tap` is in `$PATH`).
+- **Exceptions to "one pgTAP test per function":** NOTIFY/trigger listeners can't be tested with pgTAP — `ding/test/NOTIFY.rb` is a manual Ruby script using `listen`/`wait_for_notify` instead.
 - **Reload functions before testing changes:** Run `./reset.sh` whenever SQL functions or tables change.
 - **No transaction wrapper in test files:** `scripts/tap` wraps every test run in `begin; \i :FILENAME; select * from finish(); rollback;`. Never put `begin;`, `finish()`, or `rollback;` inside a test file.
 - **Self-contained minimal fixtures:** `siverstest` starts completely empty. Each test file inserts only the minimal rows required to test its target function:
@@ -263,7 +282,14 @@ xx.WebDB(w, r, "me.comment_post", jsonData)
 - **Authentication middleware:** Wrap `mux` with `xx.AuthExcept(mux, "/login", "/logout")` (or `"/f", "/e", "/z"` for `mynow`) when the entire app requires the `"ok"` cookie except for login routes; still validate `kk` inside each SQL function to resolve `person_id`.
 - **Configuration & secrets:** Load API keys, passwords, and hostnames from the `configs` table via `select o.config('key')` during startup (`Init*` functions).
 - **Server setup:**
-  - Initialize the database with `xx.InitDB(true)` in `main()` and `xx.InitDB(false)` in `TestMain`.
+  - Initialize the database with `xx.InitDB(true)` in `main()`. Go tests that need the database use `xx.InitDB(false)` in `TestMain` (see `ding/ding_test.go`); that connects to `siverstest`, so run `./reset.sh` first.
   - Listen on the app's local port behind nginx (which supplies `X-Real-IP`).
   - Handle unexpected errors in HTTP handlers with `xx.Oops(w, err)`.
+  - Every `main()` ends with OpenBSD sandboxing: call `xx.Unveil(path, flags)` for each needed path, then `xx.UnveilBlock()`, then `xx.PledgePromises(...)`. (These are no-ops on other OSes via `internal/xx/openbsd_other.go`.)
+  - Pre-request checks live in middleware: `xx.AuthExcept(mux, ...)` for cookie-only auth; write a custom wrapper when a DB check must run before every request (`stork.go`'s `storkAuth` calls `stork.auth`; `me.go`'s `storeFirst` runs `st0re.valid8` and applies its returned `head` with `xx.SetHead`).
+
+### Binaries, Build & Sandboxing
+- Each app dir (`ding/`, `me/`, `mynow/`, `nnn/`, `stork/`) is its own `package main` binary, built with `go build` from that subdirectory. `go.sh` (live server, ksh) does the full build → install to `/usr/local/bin` → install `/etc/rc.d` script → `rcctl` cycle.
+- Shared Go code lives in `internal/`: `internal/xx` (DB, head/body dispatch, cookie/auth, OpenBSD sandbox) and `internal/teleme` (Telegram TDLib client). `cmd/teleme` is a standalone CLI wrapper around `internal/teleme`, also used by `ding` via `InitTelegram`.
+- Module path is `sive.rs/sivers`. Run `go test ./...` from the repo root; DB-dependent tests need `siverstest` (run `./reset.sh` first).
 

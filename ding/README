@@ -16,8 +16,9 @@ That's the sound of an incoming HTTP request to my...
 * WhatsApp endpoint
 * Weixin endpoint
 
-The ActivityPub outbox shows the latest 20 tweets. Older posts keep their own
-URLs. WebFinger is served separately by sive.rs.
+The ActivityPub outbox is one collection of the latest 20 tweets. Older posts
+keep their own URLs. The followers collection publishes no names or count.
+WebFinger is served separately by sive.rs.
 
 Daemons make the "ding!".  It's one "ding" binary that has...
 

@@ -3,13 +3,14 @@ package main
 // This file is the bridge: serves the actor and its posts,
 // manages follows, sends tweets, collects replies and mentions.
 //
-// Inbox authentication in activitypub_verify.go 
+// Inbox authentication in activitypub_verify.go
 // Remote HTTP policy in activitypub_http.go
 // ... so the account logic doesn't have to handle either.
 
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
@@ -40,24 +41,16 @@ const (
 	KeyID              = "https://sive.rs/d#main-key"
 	PostBase           = "https://sive.rs/d/posts/" // + Tweet.ID
 	maxInboxBodyBytes  = 1 << 20                    // 1 MiB
-	maxFollowers       = 10000
 	maxTweetDeliveries = 8
-	outboxPageSize     = 20
-	maxMentions        = 10000
+	outboxSize         = 20
 	maxMentionBytes    = 16 << 10 // 16 KiB
+	asContext          = "https://www.w3.org/ns/activitystreams"
 )
-
-// appCtx scopes outbound ActivityPub work that must outlive the request that
-// triggered it. main cancels it on shutdown so deliveries stop promptly.
-var appCtx, appCancel = context.WithCancel(context.Background())
 
 var (
 	apubPrivateKey  *rsa.PrivateKey
-	outboundHTTP    *http.Client
+	apHTTP          *http.Client
 	tweetDeliveries = make(chan struct{}, maxTweetDeliveries)
-	inboundHTTP     *http.Client
-	asContext       = []string{"https://www.w3.org/ns/activitystreams"}
-	asSecContext    = []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"}
 )
 
 // INIT: load private key, and HTTP client
@@ -84,16 +77,9 @@ func InitActivityPub() error {
 		apubPrivateKey = key
 	}
 
-	safeTransport := newSafeTransport(net.DefaultResolver)
-	outboundHTTP = &http.Client{
-		Transport:     safeTransport,
+	apHTTP = &http.Client{
+		Transport:     newSafeTransport(net.DefaultResolver),
 		Timeout:       15 * time.Second,
-		CheckRedirect: disallowRedirects,
-	}
-
-	inboundHTTP = &http.Client{
-		Transport:     safeTransport,
-		Timeout:       inboxVerifyTimeout,
 		CheckRedirect: disallowRedirects,
 	}
 
@@ -106,7 +92,8 @@ func InitActivityPub() error {
 func post2Fedi(ctx context.Context, tw Tweet) {
 	log.Printf("Fedi got Tweet ID=%d message=%s", tw.ID, tw.Message)
 	create := wrapCreate(tw)
-	body, err := marshalAS(create)
+	create.Context = asContext
+	body, err := json.Marshal(create)
 	if err != nil {
 		log.Printf("Fedi marshal error: %v", err)
 		return
@@ -180,30 +167,13 @@ func apOutbox(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/d", http.StatusSeeOther)
 		return
 	}
-	w.Header().Set("Content-Type", "application/activity+json")
-	if r.URL.Query().Get("page") != "true" {
-		var count uint
-		if err := xx.DB.QueryRowContext(r.Context(), "select count(*) from (select 1 from tweets where message is not null limit $1) recent", outboxPageSize).Scan(&count); err != nil {
-			xx.Oops(w, fmt.Errorf("outbox count: %w", err))
-			return
-		}
-		col := vocab.OrderedCollection{
-			Type:       vocab.OrderedCollectionType,
-			ID:         vocab.IRI(ActorOutbox),
-			TotalItems: count,
-			First:      vocab.IRI(ActorOutbox + "?page=true"),
-		}
-		data, _ := marshalAS(col)
-		w.Write(data)
-		return
-	}
-	rows, err := xx.DB.QueryContext(r.Context(), "select id, time, message from tweets where message is not null order by time desc, id desc limit $1", outboxPageSize)
+	rows, err := xx.DB.QueryContext(r.Context(), "select id, time, message from tweets where message is not null order by time desc, id desc limit $1", outboxSize)
 	if err != nil {
 		xx.Oops(w, fmt.Errorf("outbox query: %w", err))
 		return
 	}
 	defer rows.Close()
-	var items vocab.ItemCollection
+	items := make([]apActivity, 0, outboxSize)
 	for rows.Next() {
 		var tw Tweet
 		if err := rows.Scan(&tw.ID, &tw.Time, &tw.Message); err != nil {
@@ -216,14 +186,13 @@ func apOutbox(w http.ResponseWriter, r *http.Request) {
 		xx.Oops(w, fmt.Errorf("outbox rows: %w", err))
 		return
 	}
-	page := vocab.OrderedCollectionPage{
-		Type:         vocab.OrderedCollectionPageType,
-		ID:           vocab.IRI(ActorOutbox + "?page=true"),
-		PartOf:       vocab.IRI(ActorOutbox),
-		OrderedItems: items,
-	}
-	data, _ := marshalAS(page)
-	w.Write(data)
+	writeActivityJSON(w, struct {
+		Context      string       `json:"@context"`
+		Type         string       `json:"type"`
+		ID           string       `json:"id"`
+		TotalItems   int          `json:"totalItems"`
+		OrderedItems []apActivity `json:"orderedItems"`
+	}{asContext, "OrderedCollection", ActorOutbox, len(items), items})
 }
 
 // "GET /d/followers"
@@ -232,19 +201,8 @@ func apFollowers(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/d", http.StatusSeeOther)
 		return
 	}
-	var count int
-	if err := xx.DB.QueryRow("select count(*) from followers").Scan(&count); err != nil {
-		xx.Oops(w, fmt.Errorf("followers count: %w", err))
-		return
-	}
 	w.Header().Set("Content-Type", "application/activity+json")
-	col := vocab.OrderedCollection{
-		Type:       vocab.OrderedCollectionType,
-		ID:         vocab.IRI(ActorFollowers),
-		TotalItems: uint(count),
-	}
-	data, _ := marshalAS(col)
-	w.Write(data)
+	io.WriteString(w, `{"@context":"`+asContext+`","type":"OrderedCollection","id":"`+ActorFollowers+`"}`)
 }
 
 // "GET /d/posts/{id}"
@@ -268,10 +226,9 @@ func apPost1(w http.ResponseWriter, r *http.Request) {
 		xx.Oops(w, fmt.Errorf("post %d: %w", id, err))
 		return
 	}
-	w.Header().Set("Content-Type", "application/activity+json")
 	note := noteObject(tw)
-	data, _ := marshalAS(note)
-	w.Write(data)
+	note.Context = asContext
+	writeActivityJSON(w, note)
 }
 
 // "POST /d/inbox"
@@ -286,7 +243,7 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if inboundHTTP == nil {
+	if apHTTP == nil {
 		http.Error(w, "inbox server misconfig", 500)
 		return
 	}
@@ -335,35 +292,46 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if act.ID == "" {
+			http.Error(w, "follow id missing", http.StatusBadRequest)
+			return
+		}
+
 		remoteInbox := itemToString(remoteActor.Inbox)
 		if _, err := validateRemoteURL(remoteInbox); err != nil || !sameOrigin(remoteInbox, actorURL) {
 			http.Error(w, "invalid remote inbox", http.StatusBadRequest)
 			return
 		}
 
-		limited, err := saveFollower(actorURL, remoteInbox)
+		var saved bool
+		err := xx.DB.QueryRowContext(r.Context(), "select saved from ding.ap_follower_save($1, $2)", actorURL, remoteInbox).Scan(&saved)
 		if err != nil {
 			xx.Oops(w, fmt.Errorf("save follower %s: %w", actorURL, err))
 			return
 		}
-		if limited {
+		if !saved {
 			http.Error(w, "follower limit reached", http.StatusServiceUnavailable)
 			return
 		}
 
-		accept := vocab.Activity{
-			Type:      vocab.AcceptType,
-			ID:        vocab.IRI(fmt.Sprintf("%s/activities/accept/%d", ActorID, time.Now().UnixNano())),
-			Actor:     vocab.IRI(ActorID),
-			Object:    vocab.IRI(act.ID),
-			To:        vocab.ItemCollection{vocab.IRI(actorURL)},
-			Published: time.Now().UTC(),
+		// A retry of the same Follow must produce the same Accept.
+		accept := apActivity{
+			Context: asContext,
+			Type:    "Accept",
+			ID:      fmt.Sprintf("%s/activities/accept/%x", ActorID, sha256.Sum256([]byte(actorURL+"\n"+act.ID.String()))),
+			Actor:   ActorID,
+			Object:  act.ID.String(),
+			To:      []string{actorURL},
 		}
-		acceptJSON, err := marshalASSec(accept)
+		acceptJSON, err := json.Marshal(accept)
 		if err != nil {
-			log.Printf("follow:accept marshal error: %v", err)
-		} else if err := signedPost(appCtx, remoteInbox, acceptJSON); err != nil {
+			xx.Oops(w, fmt.Errorf("marshal Accept: %w", err))
+			return
+		}
+		if err := signedPost(r.Context(), remoteInbox, acceptJSON); err != nil {
 			log.Printf("follow:accept to %s failed: %v", remoteInbox, err)
+			http.Error(w, "could not deliver Accept", http.StatusBadGateway)
+			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 
@@ -446,25 +414,15 @@ func apCreate(w http.ResponseWriter, r *http.Request, act *vocab.Activity, actor
 		return
 	}
 
-	// Bound the table, and treat replayed note ids as already seen.
-	res, err := xx.DB.ExecContext(ctx,
-		"insert into mentions (refs_id, userid, message, apub) select $1, $2, $3, $4 where (select count(*) from mentions) < $5 on conflict (apub) do nothing",
-		refsID, actorURL, content, noteID, maxMentions,
-	)
+	var saved bool
+	err = xx.DB.QueryRowContext(ctx, "select saved from ding.ap_mention_save($1, $2, $3, $4)", refsID, actorURL, content, noteID).Scan(&saved)
 	if err != nil {
 		xx.Oops(w, fmt.Errorf("save mention %s: %w", noteID, err))
 		return
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		var exists bool
-		if err := xx.DB.QueryRowContext(ctx, "select exists(select 1 from mentions where apub = $1)", noteID).Scan(&exists); err != nil {
-			xx.Oops(w, fmt.Errorf("check mention %s: %w", noteID, err))
-			return
-		}
-		if !exists {
-			http.Error(w, "mentions limit reached", http.StatusServiceUnavailable)
-			return
-		}
+	if !saved {
+		http.Error(w, "mentions limit reached", http.StatusServiceUnavailable)
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -479,62 +437,56 @@ func wantsJSON(r *http.Request) bool {
 
 var linkRe = regexp.MustCompile(`(https?://(\S+))`)
 
-func noteObject(tw Tweet) vocab.Object {
-	id := vocab.IRI(fmt.Sprintf("%s%d", PostBase, tw.ID))
+type apNote struct {
+	Context      string    `json:"@context,omitempty"`
+	Type         string    `json:"type"`
+	ID           string    `json:"id"`
+	URL          string    `json:"url"`
+	AttributedTo string    `json:"attributedTo"`
+	MediaType    string    `json:"mediaType"`
+	Content      string    `json:"content"`
+	Published    time.Time `json:"published"`
+	To           []string  `json:"to"`
+	CC           []string  `json:"cc"`
+}
+
+type apActivity struct {
+	Context   string    `json:"@context,omitempty"`
+	Type      string    `json:"type"`
+	ID        string    `json:"id"`
+	Actor     string    `json:"actor"`
+	Object    any       `json:"object"`
+	To        []string  `json:"to"`
+	CC        []string  `json:"cc,omitempty"`
+	Published time.Time `json:"published,omitzero"`
+}
+
+func noteObject(tw Tweet) apNote {
+	id := PostBase + strconv.Itoa(tw.ID)
 	content := fmt.Sprintf("<p>%s</p>", linkRe.ReplaceAllString(html.EscapeString(tw.Message), `<a href="$1">$2</a>`))
-	return vocab.Object{
-		Type:         vocab.NoteType,
-		ID:           id,
-		URL:          id,
-		AttributedTo: vocab.IRI(ActorID),
-		MediaType:    vocab.MimeType("text/html"),
-		Content: vocab.NaturalLanguageValues{
-			vocab.NilLangRef: vocab.Content(content),
-		},
-		Published: tw.Time.UTC(),
-		To: vocab.ItemCollection{
-			vocab.IRI("https://www.w3.org/ns/activitystreams#Public"),
-		},
-		CC: vocab.ItemCollection{
-			vocab.IRI(ActorFollowers),
-		},
+	return apNote{
+		Type: "Note", ID: id, URL: id, AttributedTo: ActorID,
+		MediaType: "text/html", Content: content, Published: tw.Time.UTC(),
+		To: []string{asContext + "#Public"}, CC: []string{ActorFollowers},
 	}
 }
 
-func wrapCreate(tw Tweet) vocab.Activity {
+func wrapCreate(tw Tweet) apActivity {
 	note := noteObject(tw)
-	return vocab.Activity{
-		Type:      vocab.CreateType,
-		ID:        vocab.IRI(fmt.Sprintf("%s%d#create", PostBase, tw.ID)),
-		Actor:     vocab.IRI(ActorID),
-		Published: tw.Time.UTC(),
-		To:        note.To,
-		CC:        note.CC,
-		Object:    note,
+	return apActivity{
+		Type: "Create", ID: note.ID + "#create", Actor: ActorID, Object: note,
+		Published: note.Published, To: note.To, CC: note.CC,
 	}
 }
 
-func marshalWithContext(ctx any, v any) ([]byte, error) {
-	b, err := json.Marshal(v)
+func writeActivityJSON(w http.ResponseWriter, v any) {
+	data, err := json.Marshal(v)
 	if err != nil {
-		return nil, err
+		xx.Oops(w, fmt.Errorf("marshal ActivityPub document: %w", err))
+		return
 	}
-
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-
-	m["@context"] = ctx
-	return json.Marshal(m)
-}
-
-func marshalAS(v any) ([]byte, error) {
-	return marshalWithContext(asContext, v)
-}
-
-func marshalASSec(v any) ([]byte, error) {
-	return marshalWithContext(asSecContext, v)
+	w.Header().Set("Content-Type", "application/activity+json")
+	w.Write(data)
 }
 
 func itemToString(it vocab.Item) string {
@@ -624,28 +576,6 @@ func mentionsMe(note *vocab.Object) bool {
 		return found
 	}
 	return itemRefEquals(note.Tag, me)
-}
-
-// saveFollower adds or refreshes a follower. It reports limited when the
-// table already holds maxFollowers and this actor isn't one of them.
-func saveFollower(actorURL, inbox string) (limited bool, err error) {
-	res, err := xx.DB.Exec(
-		"insert into followers (actor, inbox) select $1, $2 where (select count(*) from followers) < $3 on conflict (actor) do update set inbox = $2",
-		actorURL, inbox, maxFollowers,
-	)
-	if err != nil {
-		return false, err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		var exists bool
-		if err := xx.DB.QueryRow("select exists(select 1 from followers where actor = $1)", actorURL).Scan(&exists); err != nil {
-			return false, err
-		}
-		if !exists {
-			return true, nil // table full and this is a new follower
-		}
-	}
-	return false, nil
 }
 
 // matchPostID recognizes the exact URL we publish for a tweet.

@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ import (
 	rfcsig "github.com/dadrus/httpsig"
 	vocab "github.com/go-ap/activitypub"
 	"github.com/go-ap/httpsig"
+	"github.com/lib/pq"
 	"sive.rs/sivers/internal/xx"
 )
 
@@ -70,9 +72,8 @@ func TestActivityPub(t *testing.T) {
 	}{
 		{"APClient /d", "GET", "/d", "Accept: application/activity+json", "", 200, "slow thinker, explorer, xenophile"},
 		{"/d/", "GET", "/d/", "Accept: text/html", "", 303, `<a href="/d">See Other</a>`},
-		{"/d/outbox", "GET", "/d/outbox", "Accept: application/activity+json", "", 200, `first":"https://sive.rs/d/outbox?page=true`},
-		{"/d/outbox?page=true", "GET", "/d/outbox?page=true", "Accept: application/activity+json", "", 200, "newer tweet"},
-		{"/d/followers", "GET", "/d/followers", "Accept: application/activity+json", "", 200, `"totalItems":2`},
+		{"/d/outbox", "GET", "/d/outbox", "Accept: application/activity+json", "", 200, "newer tweet"},
+		{"/d/followers", "GET", "/d/followers", "Accept: application/activity+json", "", 200, `"id":"https://sive.rs/d/followers"`},
 		{"/d/posts/2", "GET", "/d/posts/2", "Accept: application/activity+json", "", 200, "newer tweet"},
 		{"unsigned inbox", "POST", "/d/inbox", "Accept: application/activity+json", "", 401, "inbox signature verification failed"},
 	}
@@ -93,6 +94,9 @@ func TestActivityPub(t *testing.T) {
 				t.Errorf("status = %d, want %d", rec.Code, tt.status)
 			}
 			resBody := rec.Body.String()
+			if tt.path == "/d/followers" && (strings.Contains(resBody, `"totalItems"`) || strings.Contains(resBody, `"orderedItems"`)) {
+				t.Errorf("public followers collection disclosed membership: %s", resBody)
+			}
 			if !strings.Contains(resBody, tt.contains) {
 				t.Errorf("body doesn’t contain %q see:\n%q", tt.contains, resBody)
 			}
@@ -100,9 +104,10 @@ func TestActivityPub(t *testing.T) {
 	}
 }
 
-// newTestHTTPSClient routes specific hostnames to local httptest TLS servers while
+// useTestHTTPSClient routes specific hostnames to local httptest TLS servers while
 // keeping real HTTPS scheme validation and disallowRedirects enabled.
-func newTestHTTPSClient(routes map[string]*httptest.Server) *http.Client {
+func useTestHTTPSClient(t *testing.T, routes map[string]*httptest.Server) {
+	t.Helper()
 	pool := x509.NewCertPool()
 	addrs := make(map[string]string, len(routes))
 	for host, srv := range routes {
@@ -124,11 +129,16 @@ func newTestHTTPSClient(routes map[string]*httptest.Server) *http.Client {
 			return dialer.DialContext(ctx, network, target)
 		},
 	}
-	return &http.Client{
+	orig := apHTTP
+	apHTTP = &http.Client{
 		Transport:     &safeRoundTripper{base: tr},
 		Timeout:       5 * time.Second,
 		CheckRedirect: disallowRedirects,
 	}
+	t.Cleanup(func() {
+		apHTTP.CloseIdleConnections()
+		apHTTP = orig
+	})
 }
 
 func TestActivityPubInboxAuth(t *testing.T) {
@@ -179,12 +189,10 @@ func TestActivityPubInboxAuth(t *testing.T) {
 	}))
 	defer attackerSrv.Close()
 
-	origInbound := inboundHTTP
-	inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
+	useTestHTTPSClient(t, map[string]*httptest.Server{
 		"victim.example.com":   victimSrv,
 		"attacker.example.com": attackerSrv,
 	})
-	t.Cleanup(func() { inboundHTTP = origInbound })
 
 	if _, err := xx.DB.Exec(
 		"insert into followers (id, person_id, actor, inbox, profile, pubkey) values (3, 1, $1, $2, '{}', 'x')",
@@ -648,11 +656,11 @@ func TestActivityPubSSRF(t *testing.T) {
 		}))
 		defer redirSrv.Close()
 
-		hc := newTestHTTPSClient(map[string]*httptest.Server{
+		useTestHTTPSClient(t, map[string]*httptest.Server{
 			"redir.example.com":  redirSrv,
 			"target.example.com": targetSrv,
 		})
-		resp, err := hc.Get("https://redir.example.com/start")
+		resp, err := apHTTP.Get("https://redir.example.com/start")
 		if err == nil {
 			resp.Body.Close()
 			t.Fatal("expected redirect to be rejected")
@@ -701,11 +709,16 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	var servedInbox atomic.Value
 	servedInbox.Store("https://remote.example.com/users/alice/inbox")
 	acceptCh := make(chan []byte, 4)
+	var failNextAccept atomic.Bool
 
 	remoteSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/users/alice/inbox") {
 			b, _ := io.ReadAll(r.Body)
 			acceptCh <- b
+			if failNextAccept.Swap(false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
@@ -724,16 +737,10 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	}))
 	defer remoteSrv.Close()
 
-	testHC := newTestHTTPSClient(map[string]*httptest.Server{
+	useTestHTTPSClient(t, map[string]*httptest.Server{
 		"remote.example.com": remoteSrv,
 	})
-	origInbound := inboundHTTP
-	origOutbound := outboundHTTP
-	inboundHTTP = testHC
-	outboundHTTP = testHC
 	t.Cleanup(func() {
-		inboundHTTP = origInbound
-		outboundHTTP = origOutbound
 		_, _ = xx.DB.Exec("delete from followers where actor = $1", actorURL)
 		_, _ = xx.DB.Exec("delete from mentions where userid = $1", actorURL)
 	})
@@ -797,22 +804,43 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("valid Follow saves follower and sends Accept", func(t *testing.T) {
-		servedInbox.Store("https://remote.example.com/users/alice/inbox")
-		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/1","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
-
+	t.Run("Follow without an ID does not save or send Accept", func(t *testing.T) {
+		body := []byte(`{"type":"Follow","actor":"` + actorURL + `","object":"` + ActorID + `"}`)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, signReq(body))
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("status = %d, want 202; body=%q", rec.Code, rec.Body.String())
+		var exists bool
+		if err := xx.DB.QueryRow("select exists(select 1 from followers where actor = $1)", actorURL).Scan(&exists); err != nil {
+			t.Fatal(err)
 		}
-		select {
-		case got := <-acceptCh:
-			if !strings.Contains(string(got), `"type":"Accept"`) {
-				t.Fatalf("unexpected Accept payload: %s", got)
+		if rec.Code != http.StatusBadRequest || exists || len(acceptCh) != 0 {
+			t.Fatalf("status = %d, saved = %t, Accepts = %d", rec.Code, exists, len(acceptCh))
+		}
+	})
+
+	t.Run("Follow retries failed Accept and refreshes follower inbox", func(t *testing.T) {
+		body := []byte(`{"type":"Follow","id":"` + actorURL + `/follow/1","actor":"` + actorURL + `","object":"` + ActorID + `"}`)
+		failNextAccept.Store(true)
+		var first []byte
+		for _, want := range []int{http.StatusBadGateway, http.StatusAccepted} {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, signReq(body))
+			if rec.Code != want {
+				t.Fatalf("status = %d, want %d; body=%q", rec.Code, want, rec.Body.String())
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for Accept delivery")
+			select {
+			case got := <-acceptCh:
+				var accept apActivity
+				if err := json.Unmarshal(got, &accept); err != nil || accept.Context != asContext || accept.Type != "Accept" ||
+					accept.ID == "" || accept.Actor != ActorID || accept.Object != actorURL+"/follow/1" || !slices.Equal(accept.To, []string{actorURL}) {
+					t.Fatalf("unexpected Accept: %s (%v)", got, err)
+				}
+				if first != nil && !bytes.Equal(first, got) {
+					t.Fatal("retry sent a different Accept")
+				}
+				first = got
+			default:
+				t.Fatal("no Accept delivered")
+			}
 		}
 
 		// Re-follow updates the stored inbox and sends another Accept
@@ -1009,20 +1037,67 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	})
 }
 
+func TestActivityPubConcurrentAdmission(t *testing.T) {
+	for _, tc := range []struct{ table, fill, save string }{
+		{"followers", "insert into followers (actor) select 'filler' || n from generate_series(1, 9999 - (select count(*) from followers)) n",
+			"select saved from ding.ap_follower_save($1, 'inbox')"},
+		{"mentions", "insert into mentions (message) select 'filler' from generate_series(1, 9999 - (select count(*) from mentions))",
+			"select saved from ding.ap_mention_save(null, 'actor', 'message', $1)"},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			first, err := xx.DB.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Rollback()
+			if _, err := first.Exec(tc.fill); err != nil {
+				t.Fatal(err)
+			}
+			var saved bool
+			if err := first.QueryRow(tc.save, "last-slot").Scan(&saved); err != nil || !saved {
+				t.Fatalf("last slot: saved = %t, error = %v", saved, err)
+			}
+
+			// The first writer hasn't committed. A distinct ID must wait rather
+			// than taking the same slot based on its own snapshot of the count.
+			second, err := xx.DB.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Rollback()
+			if _, err := second.Exec("set local lock_timeout = '100ms'"); err != nil {
+				t.Fatal(err)
+			}
+			err = second.QueryRow(tc.save, "other").Scan(&saved)
+			var pgErr *pq.Error
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("concurrent admission: expected lock timeout, got %v", err)
+			}
+		})
+	}
+}
+
 func TestPost2FediFansOutDistinctInboxes(t *testing.T) {
 	const inboxCount = maxTweetDeliveries + 1
 	started := make(chan struct{}, 2*inboxCount)
 	release := make(chan struct{})
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var create struct {
+			Context     string `json:"@context"`
+			Type, Actor string
+			Object      apNote
+		}
+		if err := json.NewDecoder(r.Body).Decode(&create); err != nil || create.Context != asContext || create.Type != "Create" || create.Actor != ActorID ||
+			create.Object.Content != "<p>hello</p>" || !slices.Equal(create.Object.To, []string{asContext + "#Public"}) || !slices.Equal(create.Object.CC, []string{ActorFollowers}) {
+			t.Errorf("unexpected tweet delivery: %+v (%v)", create, err)
+		}
 		started <- struct{}{}
 		<-release
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer srv.Close()
 
-	origOutbound := outboundHTTP
-	outboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{"fanout.example.com": srv})
-	t.Cleanup(func() { outboundHTTP = origOutbound })
+	useTestHTTPSClient(t, map[string]*httptest.Server{"fanout.example.com": srv})
 
 	// Two actors share one inbox; each tweet should only go there once.
 	t.Cleanup(func() { _, _ = xx.DB.Exec(`delete from followers where actor like 'https://fanout.example.com/u/%'`) })
@@ -1153,7 +1228,7 @@ func TestCopyDir(t *testing.T) {
 	}
 }
 
-func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
+func TestActivityPubBodyLimitsAndOutbox(t *testing.T) {
 	mux := router()
 
 	t.Run("inbox rejects oversized body with 413", func(t *testing.T) {
@@ -1179,32 +1254,31 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 		}))
 		defer hugeSrv.Close()
 
-		origInbound := inboundHTTP
-		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
+		useTestHTTPSClient(t, map[string]*httptest.Server{
 			"huge.example.com": hugeSrv,
 		})
-		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		// The HTTP transport caps the body before a caller can read it all.
 		req, err := http.NewRequest("GET", "https://huge.example.com/key", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := inboundHTTP.Do(req)
+		resp, err := apHTTP.Do(req)
 		if err != nil {
 			t.Fatalf("Do failed: %v", err)
 		}
 		_, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if !errors.Is(readErr, errResponseBodyTooLarge) {
-			t.Fatalf("key response ReadAll err = %v, want errResponseBodyTooLarge", readErr)
+		var tooLarge *http.MaxBytesError
+		if !errors.As(readErr, &tooLarge) || tooLarge.Limit != maxRemoteBodyBytes {
+			t.Fatalf("key response ReadAll err = %v, want MaxBytesError", readErr)
 		}
 
 		client := &verifyAPClient{
-			hc: inboundHTTP, ctx: context.Background(), origin: urlOrigin("https://huge.example.com"),
+			ctx: context.Background(), origin: urlOrigin("https://huge.example.com"),
 		}
-		if _, err := client.CtxLoadIRI(context.Background(), "https://huge.example.com/actor"); !errors.Is(err, errResponseBodyTooLarge) {
-			t.Fatalf("CtxLoadIRI err = %v, want errResponseBodyTooLarge", err)
+		if _, err := client.CtxLoadIRI(context.Background(), "https://huge.example.com/actor"); !errors.As(err, &tooLarge) {
+			t.Fatalf("CtxLoadIRI err = %v, want MaxBytesError", err)
 		}
 
 		// End-to-end inbox verification triggering go-ap/auth key fetch must fail cleanly with 401.
@@ -1231,8 +1305,8 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("outbox serves one bounded page of recent posts", func(t *testing.T) {
-		const firstID, lastID = 100, 100 + outboxPageSize + 4
+	t.Run("outbox serves one bounded collection of recent posts", func(t *testing.T) {
+		const firstID, lastID = 100, 100 + outboxSize + 4
 		t.Cleanup(func() {
 			_, _ = xx.DB.Exec("delete from tweets where id between $1 and $2", firstID, lastID+1)
 		})
@@ -1257,32 +1331,26 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 		}
 		root := get("/d/outbox")
 		var collection struct {
-			TotalItems int    `json:"totalItems"`
-			First      string `json:"first"`
+			Context               string `json:"@context"`
+			ID, Type, First, Next string
+			TotalItems            int
+			OrderedItems          []struct {
+				Type, ID, Actor string
+				Object          apNote
+			}
 		}
 		if err := json.Unmarshal(root.Body.Bytes(), &collection); root.Code != http.StatusOK || err != nil {
 			t.Fatalf("outbox status = %d, error = %v", root.Code, err)
 		}
-		if collection.TotalItems != outboxPageSize || collection.First != ActorOutbox+"?page=true" {
+		if collection.Context != asContext || collection.Type != "OrderedCollection" || collection.ID != ActorOutbox ||
+			collection.First != "" || collection.Next != "" || collection.TotalItems != outboxSize || len(collection.OrderedItems) != outboxSize {
 			t.Fatalf("unexpected outbox collection: %+v", collection)
 		}
-
-		rec := get("/d/outbox?page=true&max_id=100")
-		var page struct {
-			Next         string `json:"next"`
-			OrderedItems []struct {
-				ID string `json:"id"`
-			} `json:"orderedItems"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &page); rec.Code != http.StatusOK || err != nil {
-			t.Fatalf("outbox page status = %d, error = %v", rec.Code, err)
-		}
-		if page.Next != "" || len(page.OrderedItems) != outboxPageSize {
-			t.Fatalf("outbox page next = %q, items = %d", page.Next, len(page.OrderedItems))
-		}
-		for i, item := range page.OrderedItems {
-			if want := fmt.Sprintf("%s%d#create", PostBase, lastID-i); item.ID != want {
-				t.Fatalf("outbox item %d = %q, want %q", i, item.ID, want)
+		for i, item := range collection.OrderedItems {
+			id := fmt.Sprintf("%s%d", PostBase, lastID-i)
+			if item.Type != "Create" || item.Actor != ActorID || item.ID != id+"#create" ||
+				item.Object.Type != "Note" || item.Object.ID != id || item.Object.AttributedTo != ActorID || item.Object.Content == "" {
+				t.Fatalf("unexpected outbox item %d: %+v", i, item)
 			}
 		}
 		if code := get(fmt.Sprintf("/d/posts/%d", lastID+1)).Code; code != http.StatusNotFound {
@@ -1292,7 +1360,13 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 }
 
 func TestHTTPServerConfig(t *testing.T) {
-	srv := newHTTPServer(router())
+	ctx, cancel := context.WithCancel(t.Context())
+	srv := newHTTPServer(ctx, router())
+	base := srv.BaseContext(nil)
+	cancel()
+	if base.Err() != context.Canceled {
+		t.Fatal("shutdown did not cancel the HTTP request base context")
+	}
 	if srv.Addr != "127.0.0.1:2407" {
 		t.Fatalf("Addr = %q, want 127.0.0.1:2407", srv.Addr)
 	}
@@ -1340,11 +1414,9 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		origInbound := inboundHTTP
-		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
+		useTestHTTPSClient(t, map[string]*httptest.Server{
 			"slow.example.com": srv,
 		})
-		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://slow.example.com/u","object":{"type":"Note","content":"hi"}}`)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1432,13 +1504,11 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}))
 		defer sameSrv.Close()
 
-		origInbound := inboundHTTP
-		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
+		useTestHTTPSClient(t, map[string]*httptest.Server{
 			"victim-owner.example.com":   victimSrv,
 			"attacker-owner.example.com": attackerSrv,
 			"same-owner.example.com":     sameSrv,
 		})
-		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		xBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + victimActorURL + `","object":{"type":"Note","content":"hi"}}`)
 		rec := httptest.NewRecorder()
@@ -1466,12 +1536,10 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		origInbound := inboundHTTP
-		inboundHTTP = newTestHTTPSClient(map[string]*httptest.Server{
+		useTestHTTPSClient(t, map[string]*httptest.Server{
 			"multi-a.example.com": srv,
 			"multi-b.example.com": srv,
 		})
-		t.Cleanup(func() { inboundHTTP = origInbound })
 
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://multi-a.example.com/u","object":{"type":"Note","content":"hi"}}`)
 		sum := sha256.Sum256(body)

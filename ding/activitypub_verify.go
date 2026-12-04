@@ -64,7 +64,7 @@ func verifyInbox(r *http.Request, body []byte) (vocab.Actor, error) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), inboxVerifyTimeout)
 	defer cancel()
-	client := &verifyAPClient{hc: inboundHTTP, ctx: ctx, origin: origin}
+	client := &verifyAPClient{ctx: ctx, origin: origin}
 	// The verifier's key loader stores the resolved actor, so don't share it.
 	actor, err := auth.HTTPSignature(auth.WithClient(client)).Verify(r)
 	if err != nil {
@@ -83,7 +83,6 @@ func verifyInbox(r *http.Request, body []byte) (vocab.Actor, error) {
 // go-ap/auth loads keys through Do and their owners through CtxLoadIRI.
 // Pin both to the same origin and deadline, even when auth uses Background.
 type verifyAPClient struct {
-	hc     *http.Client
 	ctx    context.Context
 	origin string
 }
@@ -92,7 +91,7 @@ func (c *verifyAPClient) Do(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil || c.origin == "" || urlOrigin(req.URL.String()) != c.origin {
 		return nil, fmt.Errorf("key or owner URL outside signature key origin")
 	}
-	return c.hc.Do(req.Clone(c.ctx))
+	return apHTTP.Do(req.Clone(c.ctx))
 }
 
 func (c *verifyAPClient) CtxLoadIRI(_ context.Context, iri vocab.IRI) (vocab.Item, error) {

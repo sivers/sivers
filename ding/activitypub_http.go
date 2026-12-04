@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,7 +43,7 @@ func signedPost(ctx context.Context, inboxURL string, body []byte) error {
 		return fmt.Errorf("failed to sign request: %w", err)
 	}
 
-	resp, err := outboundHTTP.Do(req)
+	resp, err := apHTTP.Do(req)
 	if err != nil {
 		return err
 	}
@@ -215,37 +214,6 @@ type netIPResolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
-var errResponseBodyTooLarge = errors.New("remote response body too large")
-
-type limitedReadCloser struct {
-	rc        io.ReadCloser
-	remaining int64
-}
-
-func (l *limitedReadCloser) Read(p []byte) (int, error) {
-	if l.remaining <= 0 {
-		var probe [1]byte
-		n, err := l.rc.Read(probe[:])
-		if n > 0 {
-			return 0, errResponseBodyTooLarge
-		}
-		if err == nil {
-			return 0, nil
-		}
-		return 0, err
-	}
-	if int64(len(p)) > l.remaining {
-		p = p[:l.remaining]
-	}
-	n, err := l.rc.Read(p)
-	l.remaining -= int64(n)
-	return n, err
-}
-
-func (l *limitedReadCloser) Close() error {
-	return l.rc.Close()
-}
-
 type safeRoundTripper struct {
 	base http.RoundTripper
 }
@@ -261,7 +229,7 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if err != nil {
 		return nil, err
 	}
-	resp.Body = &limitedReadCloser{rc: resp.Body, remaining: maxRemoteBodyBytes}
+	resp.Body = http.MaxBytesReader(nil, resp.Body, maxRemoteBodyBytes)
 	return resp, nil
 }
 
