@@ -11,7 +11,7 @@ create function me.article(_uri text, out body text) as $$
 		(select jsonb_agg(r) from (
 			select created_at as ymd,
 			name,
-			replace(o.hyperlink(comment), e'\n', e'\n<br>') as comment
+			replace(comment, e'\n', e'\n<br>') as comment
 			from comments
 			where uri = $1
 			order by id

@@ -15,7 +15,7 @@ insert into ips (range, country, state, city) values ('[16843008,16843264)', 'GB
 select setval('people_id_seq', 1);
 select setval('comments_id_seq', 1);
 
-select plan(16);
+select plan(22);
 select is(count(*)::integer, 1, 'one comment') from comments;
 
 ---- A GOOD POST:
@@ -57,11 +57,31 @@ from me.comment_post(jsonb_build_object(
 	'comment', 'A <strong>new</strong> comment.'));
 
 select is(head, null, 'empty head'),
-	is(body, '<html>NO uri=apost,email=willy@wonka.com,comment=&lt;img src=x onerror=alert(1)</html>', 'escapes unclosed tag')
+	is(body, '<html>NO uri=apost,email=willy@wonka.com,comment=img src=x onerror=alert(1)</html>', 'strips stray bracket')
 from me.comment_post(jsonb_build_object(
 	'uri', 'apost',
 	'email', 'willy@wonka.com',
 	'comment', '<img src=x onerror=alert(1)'));
+
+select is(head, null, 'empty head'),
+	is(body, '<html>OK uri=apost,name=Posterman</html>', 'posted ok')
+from me.comment_post(jsonb_build_object(
+	'uri', 'apost',
+	'email', 'past@poster.com',
+	'comment', e'<script>alert(1)</script> <img src=x onerror=alert(1)>\r\n<b>hi</b> \u0007\u200b\u202e',
+	'ip', '1.1.1.1'));
+
+select is(count(*)::integer, 3, 'third comment') from comments;
+select is(comment, e'alert(1) \nhi', 'tags and hidden chars stripped')
+from comments order by id desc limit 1;
+
+select is(head, e'303\r\nLocation: /thanks', 'tag-only comment refused')
+from me.comment_post(jsonb_build_object(
+	'uri', 'apost',
+	'email', 'past@poster.com',
+	'comment', '<b></b>',
+	'ip', '1.1.1.1'));
+select is(count(*)::integer, 3, 'still three comments') from comments;
 
 select is(head, e'303\r\nLocation: /apost', 'dupe sends back'),
 	is(body, null)

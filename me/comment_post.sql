@@ -9,8 +9,15 @@ declare
 begin
 	-- clean email: lowercase and no whitespace
 	_email = o.clean_email($1->>'email');
-	-- clean comment: remove \r and tags
-	_comment = regexp_replace(replace($1->>'comment', e'\r', ''), '</?[^>]+?>', '', 'g');
+	-- clean comment: remove \r and all tags, then stray angle brackets,
+	-- control chars, zero-width, and bidi overrides (same classes as o.clean_name)
+	_comment = btrim(regexp_replace(
+		regexp_replace(replace($1->>'comment', e'\r', ''), '</?[^>]+?>', '', 'g'),
+		'[<>\u0001-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]', '', 'g'));
+	if _comment is null or length(_comment) = 0 then
+		head = e'303\r\nLocation: /thanks';
+		return;
+	end if;
 
 	-- If form submitted URI not in my URIs, stop now
 	_uri = $1->>'uri';
