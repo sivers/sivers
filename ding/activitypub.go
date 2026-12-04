@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -32,49 +31,25 @@ import (
 	"github.com/dunglas/httpsfv"
 	vocab "github.com/go-ap/activitypub"
 	"github.com/go-ap/auth"
-	"github.com/go-ap/filters"
 	"github.com/go-ap/httpsig"
-	"golang.org/x/net/publicsuffix"
 	"sive.rs/sivers/internal/xx"
 )
 
 const (
-	ActorID                = "https://sive.rs/d"
-	ActorInbox             = "https://sive.rs/d/inbox"
-	ActorOutbox            = "https://sive.rs/d/outbox"
-	ActorFollowers         = "https://sive.rs/d/followers"
-	KeyID                  = "https://sive.rs/d#main-key"
-	PostBase               = "https://sive.rs/d/posts/" // + Tweet.ID
-	inboxHost              = "sive.rs"
-	maxSignatureSkew       = 5 * time.Minute
-	maxInboxBodyBytes      = 1 << 20 // 1 MiB
-	maxRemoteBodyBytes     = 1 << 20 // 1 MiB
-	maxProfileBytes        = 4 << 10 // 4 KiB cap on followers.profile
-	outboxPageSize         = 20
-	maxFollowers           = 10000
-	maxFollowersPerDomain  = maxFollowers / 10 // per registrable domain or IP block
-	maxDeliveryConcurrency = 8
-	maxDeliveryBudget      = 10 * time.Minute // bounds one post's whole fan-out
-	maxInboxFailures       = 5                // misses before an inbox is skipped
-	inboxFailureCooldown   = 30 * time.Minute
-	maxInboxHealthEntries  = 4096
-	maxAcceptConcurrency   = 8
-	maxInboxConcurrency    = 8
-	maxRFCSignatureLabels  = 2
-	inboxWindow            = time.Minute
-	inboxPerIPLimit        = 60
-	inboxGlobalLimit       = 180
-	inboxVerifyTimeout     = 8 * time.Second
-	remoteKeyCacheSize     = 256
-	remoteKeyCacheTTL      = 5 * time.Minute
-	followWindow           = time.Minute
-	followPerOriginLimit   = 10
-	followGlobalLimit      = 60
-	createWindow           = time.Minute
-	createPerOriginLimit   = 10
-	createGlobalLimit      = 60
-	maxMentions            = 10000
-	maxMentionBytes        = 16 << 10 // 16 KiB
+	ActorID               = "https://sive.rs/d"
+	ActorOutbox           = "https://sive.rs/d/outbox"
+	ActorFollowers        = "https://sive.rs/d/followers"
+	KeyID                 = "https://sive.rs/d#main-key"
+	PostBase              = "https://sive.rs/d/posts/" // + Tweet.ID
+	inboxHost             = "sive.rs"
+	maxSignatureSkew      = 5 * time.Minute
+	maxInboxBodyBytes     = 1 << 20 // 1 MiB
+	maxRemoteBodyBytes    = 1 << 20 // 1 MiB
+	maxFollowers          = 10000
+	maxRFCSignatureLabels = 2
+	inboxVerifyTimeout    = 8 * time.Second
+	maxMentions           = 10000
+	maxMentionBytes       = 16 << 10 // 16 KiB
 )
 
 type inboxKeyIDsCtxKey struct{}
@@ -102,13 +77,6 @@ var (
 	outboundHTTP    *http.Client
 	inboundClient   *apClient
 	inboundVerifier actorVerifier
-	inboxLimiter    = newRateLimiter(inboxWindow, inboxPerIPLimit, inboxGlobalLimit)
-	inboxSem        = make(chan struct{}, maxInboxConcurrency)
-	remoteKeys      = newRemoteKeyCache(remoteKeyCacheSize, remoteKeyCacheTTL)
-	followLimiter   = newFollowRateLimiter(followWindow, followPerOriginLimit, followGlobalLimit)
-	createLimiter   = newRateLimiter(createWindow, createPerOriginLimit, createGlobalLimit)
-	acceptSem       = make(chan struct{}, maxAcceptConcurrency)
-	inboxHealth     = newInboxHealthTracker(maxInboxHealthEntries, maxInboxFailures, inboxFailureCooldown)
 	asContext       = []string{"https://www.w3.org/ns/activitystreams"}
 	asSecContext    = []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"}
 )
@@ -156,11 +124,7 @@ func InitActivityPub() error {
 		defer cancel()
 		keyIDs, _ := r.Context().Value(inboxKeyIDsCtxKey{}).([]string)
 		vc := newVerifyAPClient(ctx, inboundClient, keyIDs)
-		opts := []auth.InitFn{auth.WithClient(vc)}
-		if ks := newCachedKeyStore(remoteKeys, keyIDs); ks != nil {
-			opts = append(opts, auth.WithStorage(ks))
-		}
-		return auth.HTTPSignature(opts...).Verify(r)
+		return auth.HTTPSignature(auth.WithClient(vc)).Verify(r)
 	})
 
 	return nil
@@ -168,6 +132,9 @@ func InitActivityPub() error {
 
 /////////////// LISTENER-TRIGGERED:
 
+// post2Fedi fans a new tweet out to every follower's inbox, one goroutine
+// per inbox. A slow or dead inbox delays (at most) that one delivery; it
+// cannot hold up the others.
 func post2Fedi(ctx context.Context, tw Tweet) {
 	log.Printf("Fedi got Tweet ID=%d message=%s", tw.ID, tw.Message)
 	create := wrapCreate(tw)
@@ -182,169 +149,28 @@ func post2Fedi(ctx context.Context, tw Tweet) {
 		return
 	}
 	defer rows.Close()
-	var inboxes []string
+	var wg sync.WaitGroup
 	for rows.Next() {
 		var inbox string
 		if err := rows.Scan(&inbox); err != nil {
 			log.Printf("Fedi error reading inbox: %v", err)
 			continue
 		}
-		inboxes = append(inboxes, inbox)
-	}
-	if err := rows.Err(); err != nil {
-		log.Printf("Fedi error reading followers: %v", err)
-		return
-	}
-	rows.Close()
-
-	deliverToInboxes(ctx, inboxes, body)
-}
-
-// deliverToInboxes fans body out to inboxes with a bounded worker pool and an
-// overall budget, so a set of slow or tarpitting inboxes cannot hold the post
-// (or process shutdown) hostage. Inboxes that keep failing are skipped until
-// their cooldown expires.
-func deliverToInboxes(ctx context.Context, inboxes []string, body []byte) {
-	if len(inboxes) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, maxDeliveryBudget)
-	defer cancel()
-
-	seen := make(map[string]struct{}, len(inboxes))
-	targets := make(chan string)
-	var wg sync.WaitGroup
-	for range maxDeliveryConcurrency {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for target := range targets {
-				if err := signedPost(ctx, target, body); err != nil {
-					inboxHealth.fail(target)
-					log.Printf("Fedi FAILED to %s: %v", target, err)
-				} else {
-					inboxHealth.succeed(target)
-					log.Printf("Fedi DONE to %s", target)
-				}
+			if err := signedPost(ctx, inbox, body); err != nil {
+				log.Printf("Fedi FAILED to %s: %v", inbox, err)
+			} else {
+				log.Printf("Fedi DONE to %s", inbox)
 			}
 		}()
 	}
-
-	var skipped int
-producer:
-	for _, inbox := range inboxes {
-		if _, dup := seen[inbox]; dup {
-			continue
-		}
-		seen[inbox] = struct{}{}
-		if !inboxHealth.allow(inbox) {
-			skipped++
-			continue
-		}
-		select {
-		case targets <- inbox:
-		case <-ctx.Done():
-			break producer
-		}
+	if err := rows.Err(); err != nil {
+		log.Printf("Fedi error reading followers: %v", err)
 	}
-	close(targets)
+	rows.Close()
 	wg.Wait()
-	if skipped > 0 {
-		log.Printf("Fedi skipped %d unhealthy inboxes", skipped)
-	}
-	if err := ctx.Err(); err != nil && len(seen) > skipped {
-		log.Printf("Fedi delivery stopped early: %v", err)
-	}
-}
-
-func deliverAsync(ctx context.Context, inboxURL string, body []byte) {
-	select {
-	case acceptSem <- struct{}{}:
-		go func() {
-			defer func() { <-acceptSem }()
-			if err := signedPost(ctx, inboxURL, body); err != nil {
-				log.Printf("SENT follow:accept to %s: %v", inboxURL, err)
-			}
-		}()
-	default:
-		log.Printf("follow:accept queue full, dropping delivery to %s", inboxURL)
-	}
-}
-
-// inboxHealthTracker remembers inboxes that keep failing so a hostile follower
-// cannot tarpit every future delivery. Entries expire so a flaky server can
-// recover on its own.
-type inboxHealthTracker struct {
-	mu       sync.Mutex
-	maxSize  int
-	limit    int
-	cooldown time.Duration
-	entries  map[string]*inboxFailure
-}
-
-type inboxFailure struct {
-	count   int
-	retryAt time.Time
-}
-
-func newInboxHealthTracker(maxSize, limit int, cooldown time.Duration) *inboxHealthTracker {
-	return &inboxHealthTracker{
-		maxSize:  maxSize,
-		limit:    limit,
-		cooldown: cooldown,
-		entries:  make(map[string]*inboxFailure),
-	}
-}
-
-func (h *inboxHealthTracker) allow(inbox string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	e, ok := h.entries[inbox]
-	if !ok || e.count < h.limit {
-		return true
-	}
-	if !time.Now().Before(e.retryAt) {
-		delete(h.entries, inbox)
-		return true
-	}
-	return false
-}
-
-func (h *inboxHealthTracker) succeed(inbox string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.entries, inbox)
-}
-
-func (h *inboxHealthTracker) fail(inbox string) {
-	now := time.Now()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	e, ok := h.entries[inbox]
-	if !ok {
-		if len(h.entries) >= h.maxSize {
-			h.pruneLocked(now)
-			if len(h.entries) >= h.maxSize {
-				return
-			}
-		}
-		e = &inboxFailure{}
-		h.entries[inbox] = e
-	}
-	if e.count < h.limit {
-		e.count++
-	}
-	if e.count >= h.limit {
-		e.retryAt = now.Add(h.cooldown)
-	}
-}
-
-func (h *inboxHealthTracker) pruneLocked(now time.Time) {
-	for inbox, e := range h.entries {
-		if !now.Before(e.retryAt) {
-			delete(h.entries, inbox)
-		}
-	}
 }
 
 /////////////// HTTP HANDLERS: (function names start with ap)
@@ -380,12 +206,12 @@ func apOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/activity+json")
+	var count int
+	if err := xx.DB.QueryRow("select count(*) from tweets").Scan(&count); err != nil {
+		xx.Oops(w, fmt.Errorf("outbox count: %w", err))
+		return
+	}
 	if r.URL.Query().Get("page") != "true" {
-		var count int
-		if err := xx.DB.QueryRow("select count(*) from tweets").Scan(&count); err != nil {
-			xx.Oops(w, fmt.Errorf("outbox count: %w", err))
-			return
-		}
 		col := vocab.OrderedCollection{
 			Type:       vocab.OrderedCollectionType,
 			ID:         vocab.IRI(ActorOutbox),
@@ -396,58 +222,30 @@ func apOutbox(w http.ResponseWriter, r *http.Request) {
 		w.Write(data)
 		return
 	}
-	var (
-		rows     *sql.Rows
-		err      error
-		pageID   = ActorOutbox + "?page=true"
-		maxIDStr = r.URL.Query().Get("max_id")
-	)
-	if maxIDStr != "" {
-		maxID, err := strconv.Atoi(maxIDStr)
-		if err != nil || maxID <= 0 {
-			http.Error(w, "invalid max_id", http.StatusBadRequest)
-			return
-		}
-		pageID = fmt.Sprintf("%s?page=true&max_id=%d", ActorOutbox, maxID)
-		rows, err = xx.DB.Query("select id, time, message from tweets where id < $1 order by id desc limit $2", maxID, outboxPageSize+1)
-	} else {
-		rows, err = xx.DB.Query("select id, time, message from tweets order by id desc limit $1", outboxPageSize+1)
-	}
+	rows, err := xx.DB.Query("select id, time, message from tweets order by time desc")
 	if err != nil {
 		xx.Oops(w, fmt.Errorf("outbox query: %w", err))
 		return
 	}
 	defer rows.Close()
-	var tweets []Tweet
+	var items vocab.ItemCollection
 	for rows.Next() {
 		var tw Tweet
 		if err := rows.Scan(&tw.ID, &tw.Time, &tw.Message); err != nil {
 			xx.Oops(w, fmt.Errorf("outbox row: %w", err))
 			return
 		}
-		tweets = append(tweets, tw)
+		items = append(items, wrapCreate(tw))
 	}
 	if err := rows.Err(); err != nil {
 		xx.Oops(w, fmt.Errorf("outbox rows: %w", err))
 		return
 	}
-	hasMore := len(tweets) > outboxPageSize
-	if hasMore {
-		tweets = tweets[:outboxPageSize]
-	}
-	items := make(vocab.ItemCollection, 0, len(tweets))
-	for _, tw := range tweets {
-		items = append(items, wrapCreate(tw))
-	}
 	page := vocab.OrderedCollectionPage{
 		Type:         vocab.OrderedCollectionPageType,
-		ID:           vocab.IRI(pageID),
+		ID:           vocab.IRI(ActorOutbox + "?page=true"),
 		PartOf:       vocab.IRI(ActorOutbox),
 		OrderedItems: items,
-	}
-	if hasMore && len(tweets) > 0 {
-		lastID := tweets[len(tweets)-1].ID
-		page.Next = vocab.IRI(fmt.Sprintf("%s?page=true&max_id=%d", ActorOutbox, lastID))
 	}
 	data, _ := marshalAS(page)
 	w.Write(data)
@@ -518,18 +316,6 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !inboxLimiter.allow(clientIP(r)) {
-		http.Error(w, "too many inbox requests", http.StatusTooManyRequests)
-		return
-	}
-	select {
-	case inboxSem <- struct{}{}:
-		defer func() { <-inboxSem }()
-	default:
-		http.Error(w, "inbox busy", http.StatusServiceUnavailable)
-		return
-	}
-
 	origBody := http.MaxBytesReader(w, r.Body, maxInboxBodyBytes)
 	defer origBody.Close()
 	body, err := io.ReadAll(origBody)
@@ -596,9 +382,6 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if allSameString(keyIDs) {
-		remoteKeys.put(keyIDs[0], remoteActor)
-	}
 
 	it, err := vocab.UnmarshalJSON(body)
 	if err != nil {
@@ -626,22 +409,13 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "follow target mismatch", http.StatusBadRequest)
 			return
 		}
-		group := followGroupKey(actorURL)
-		if group == "" {
-			group = urlOrigin(actorURL)
-		}
-		if group == "" || !followLimiter.allow(group) {
-			http.Error(w, "too many follow requests", http.StatusTooManyRequests)
-			return
-		}
 
 		// Signature verification already loaded the actor (with its inbox)
 		// from the remote, so only fetch the document when the inbox is
 		// missing from what we have.
 		remoteInbox := itemToString(remoteActor.Inbox)
-		var profile []byte
 		if remoteInbox == "" {
-			a, raw, err := fetchActorContext(r.Context(), actorURL)
+			a, err := fetchActorContext(r.Context(), actorURL)
 			if err != nil {
 				http.Error(w, "cannot fetch actor", http.StatusBadGateway)
 				return
@@ -651,9 +425,6 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			remoteInbox = itemToString(a.Inbox)
-			profile = storedProfile(a, raw)
-		} else {
-			profile = storedProfile(&remoteActor, nil)
 		}
 
 		if _, err := validateRemoteURL(remoteInbox); err != nil || !sameOrigin(remoteInbox, actorURL) {
@@ -661,7 +432,7 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		limited, err := saveFollower(r.Context(), actorURL, remoteInbox, group, profile)
+		limited, err := saveFollower(actorURL, remoteInbox)
 		if err != nil {
 			xx.Oops(w, fmt.Errorf("save follower %s: %w", actorURL, err))
 			return
@@ -685,8 +456,8 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 		acceptJSON, err := marshalASSec(accept)
 		if err != nil {
 			log.Printf("follow:accept marshal error: %v", err)
-		} else {
-			deliverAsync(appCtx, remoteInbox, acceptJSON)
+		} else if err := signedPost(appCtx, remoteInbox, acceptJSON); err != nil {
+			log.Printf("SENT follow:accept to %s: %v", remoteInbox, err)
 		}
 		w.WriteHeader(http.StatusAccepted)
 
@@ -749,10 +520,6 @@ func apInbox(w http.ResponseWriter, r *http.Request) {
 			}
 			if !sameOrigin(noteID, actorURL) {
 				http.Error(w, "note id origin mismatch", http.StatusForbidden)
-				return
-			}
-			if !createLimiter.allow(followGroupKey(actorURL)) {
-				http.Error(w, "too many mentions", http.StatusTooManyRequests)
 				return
 			}
 			content := cleanMentionContent(vocab.ContentOf(*note))
@@ -839,9 +606,6 @@ func wrapCreate(tw Tweet) vocab.Activity {
 }
 
 func signedPost(ctx context.Context, inboxURL string, body []byte) error {
-	if _, err := validateRemoteURL(inboxURL); err != nil {
-		return fmt.Errorf("invalid inbox url %q: %w", inboxURL, err)
-	}
 	req, err := http.NewRequestWithContext(ctx, "POST", inboxURL, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -909,9 +673,6 @@ func (c *apClient) LoadIRI(iri vocab.IRI) (vocab.Item, error) {
 }
 
 func (c *apClient) CtxGet(ctx context.Context, rawURL string) (*http.Response, error) {
-	if _, err := validateRemoteURL(rawURL); err != nil {
-		return nil, fmt.Errorf("invalid url %q: %w", rawURL, err)
-	}
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -985,35 +746,31 @@ func itemRefEquals(it vocab.Item, want string) bool {
 	return itemToString(it) == want
 }
 
-func fetchActor(actorURL string) (*vocab.Actor, []byte, error) {
-	return fetchActorContext(context.Background(), actorURL)
-}
-
-func fetchActorContext(parent context.Context, actorURL string) (*vocab.Actor, []byte, error) {
+func fetchActorContext(parent context.Context, actorURL string) (*vocab.Actor, error) {
 	ctx, cancel := context.WithTimeout(parent, inboxVerifyTimeout)
 	defer cancel()
 
 	resp, err := inboundClient.CtxGet(ctx, actorURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("fetch %s: status %d", actorURL, resp.StatusCode)
+		return nil, fmt.Errorf("fetch %s: status %d", actorURL, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBodyBytes+1))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(body) > maxRemoteBodyBytes {
-		return nil, nil, fmt.Errorf("fetch %s: response too large", actorURL)
+		return nil, fmt.Errorf("fetch %s: response too large", actorURL)
 	}
 
 	it, err := vocab.UnmarshalJSON(body)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	var act *vocab.Actor
@@ -1021,12 +778,12 @@ func fetchActorContext(parent context.Context, actorURL string) (*vocab.Actor, [
 		act = a
 		return nil
 	}); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if act == nil {
-		return nil, nil, fmt.Errorf("actor %s: not an actor", actorURL)
+		return nil, fmt.Errorf("actor %s: not an actor", actorURL)
 	}
-	return act, body, nil
+	return act, nil
 }
 
 var tagRe = regexp.MustCompile(`(?s)<[^>]*>`)
@@ -1305,128 +1062,26 @@ func verifyDraftDigest(h http.Header, body []byte) error {
 	return nil
 }
 
-// followGroupKey groups every host that a single party can cheaply control:
-// the registrable domain for hostnames (*.evil.example all collapse to
-// evil.example) and the surrounding address block for IP literals. Used to key
-// rate limits and the per-group follower cap.
-func followGroupKey(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return urlOrigin(rawURL)
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "" {
-		return urlOrigin(rawURL)
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if ip.Is4() {
-			return netip.PrefixFrom(ip, 24).Masked().String()
-		}
-		return netip.PrefixFrom(ip, 64).Masked().String()
-	}
-	if domain, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
-		return domain
-	}
-	return host
-}
-
-// followerGroupMatch turns a followGroupKey into the equality value and LIKE
-// pattern used by followerGroupCountSQL to count followers in the same group.
-func followerGroupMatch(group string) (exact, pattern string) {
-	if p, err := netip.ParsePrefix(group); err == nil {
-		addr := p.Masked().Addr()
-		if addr.Is4() {
-			// "203.0.113" matches every host in the /24.
-			prefix := strings.TrimSuffix(addr.String(), ".0")
-			return prefix, prefix + ".%"
-		}
-		return addr.String(), addr.String()
-	}
-	return group, "%." + group
-}
-
-// followerGroupCountSQL counts followers whose actor host belongs to the same
-// client group as $1/$2. actors are validated https URLs, so the host is the
-// scheme-less authority.
-const followerGroupCountSQL = `
-select count(*) from followers
-where regexp_replace(lower(split_part(regexp_replace(actor, '^[a-zA-Z][a-zA-Z0-9+.-]*://', ''), '/', 1)), ':[0-9]+$', '') = $1
-   or regexp_replace(lower(split_part(regexp_replace(actor, '^[a-zA-Z][a-zA-Z0-9+.-]*://', ''), '/', 1)), ':[0-9]+$', '') like $2`
-
-// followersLockKey serializes follower writes so the global and per-group caps
-// cannot be raced by concurrent follows.
-const followersLockKey = int64(0x666f6c6c6f77) // "follow"
-
-// saveFollower inserts or refreshes a follower under an advisory lock. It
-// reports limited when the follow would exceed maxFollowers or
-// maxFollowersPerDomain. The checks and the write happen in one transaction,
-// so concurrent follows cannot slip past the caps.
-func saveFollower(ctx context.Context, actorURL, inbox, group string, profile []byte) (limited bool, err error) {
-	tx, err := xx.DB.BeginTx(ctx, nil)
+// saveFollower adds or refreshes a follower. It reports limited when the
+// table already holds maxFollowers and this actor isn't one of them.
+func saveFollower(actorURL, inbox string) (limited bool, err error) {
+	res, err := xx.DB.Exec(
+		"insert into followers (actor, inbox) select $1, $2 where (select count(*) from followers) < $3 on conflict (actor) do update set inbox = $2",
+		actorURL, inbox, maxFollowers,
+	)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx, "select pg_advisory_xact_lock($1)", followersLockKey); err != nil {
-		return false, err
-	}
-
-	var exists bool
-	if err := tx.QueryRowContext(ctx, "select exists(select 1 from followers where actor = $1)", actorURL).Scan(&exists); err != nil {
-		return false, err
-	}
-	if !exists {
-		var count int
-		if err := tx.QueryRowContext(ctx, "select count(*) from followers").Scan(&count); err != nil {
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		var exists bool
+		if err := xx.DB.QueryRow("select exists(select 1 from followers where actor = $1)", actorURL).Scan(&exists); err != nil {
 			return false, err
 		}
-		if count >= maxFollowers {
-			return true, nil
-		}
-		exact, pattern := followerGroupMatch(group)
-		var groupCount int
-		if err := tx.QueryRowContext(ctx, followerGroupCountSQL, exact, pattern).Scan(&groupCount); err != nil {
-			return false, err
-		}
-		if groupCount >= maxFollowersPerDomain {
-			return true, nil
+		if !exists {
+			return true, nil // table full and this is a new follower
 		}
 	}
-
-	if _, err := tx.ExecContext(ctx,
-		"insert into followers (actor, inbox, profile) values ($1, $2, $3) on conflict (actor) do update set inbox = $2, profile = $3",
-		actorURL, inbox, profile,
-	); err != nil {
-		return false, err
-	}
-	return false, tx.Commit()
-}
-
-// storedProfile keeps followers.profile small. The raw actor document is kept
-// when it already fits; otherwise only the fields we might display are stored.
-// Without a cap a remote could park maxRemoteBodyBytes per follower.
-func storedProfile(actor *vocab.Actor, raw []byte) []byte {
-	if len(raw) > 0 && len(raw) <= maxProfileBytes {
-		return raw
-	}
-	if actor == nil {
-		return nil
-	}
-	b, err := marshalAS(vocab.Actor{
-		ID:                actor.ID,
-		Type:              actor.Type,
-		Name:              actor.Name,
-		URL:               actor.URL,
-		PreferredUsername: actor.PreferredUsername,
-		Inbox:             actor.Inbox,
-		Published:         actor.Published,
-	})
-	if err != nil || len(b) > maxProfileBytes {
-		return nil
-	}
-	return b
+	return false, nil
 }
 
 func urlOrigin(rawURL string) string {
@@ -1707,104 +1362,6 @@ func newSafeTransport(resolver netIPResolver) http.RoundTripper {
 	return &safeRoundTripper{base: base}
 }
 
-type rateLimiter struct {
-	mu          sync.Mutex
-	window      time.Duration
-	perKey      int
-	globalLimit int
-	buckets     map[string][]time.Time
-	global      []time.Time
-}
-
-func newRateLimiter(window time.Duration, perKey, globalLimit int) *rateLimiter {
-	return &rateLimiter{
-		window:      window,
-		perKey:      perKey,
-		globalLimit: globalLimit,
-		buckets:     make(map[string][]time.Time),
-	}
-}
-
-func newFollowRateLimiter(window time.Duration, perOrigin, globalLimit int) *rateLimiter {
-	return newRateLimiter(window, perOrigin, globalLimit)
-}
-
-func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
-	i := 0
-	for i < len(ts) && !ts[i].After(cutoff) {
-		i++
-	}
-	if i == 0 {
-		return ts
-	}
-	return append(ts[:0], ts[i:]...)
-}
-
-func (rl *rateLimiter) allow(key string) bool {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	now := time.Now()
-	cutoff := now.Add(-rl.window)
-
-	rl.global = pruneTimes(rl.global, cutoff)
-	if len(rl.global) >= rl.globalLimit {
-		return false
-	}
-
-	if len(rl.buckets) > rl.globalLimit*2 {
-		for k, ts := range rl.buckets {
-			ts = pruneTimes(ts, cutoff)
-			if len(ts) == 0 {
-				delete(rl.buckets, k)
-			} else {
-				rl.buckets[k] = ts
-			}
-		}
-	}
-
-	ts := pruneTimes(rl.buckets[key], cutoff)
-	if len(ts) >= rl.perKey {
-		if len(ts) == 0 {
-			delete(rl.buckets, key)
-		} else {
-			rl.buckets[key] = ts
-		}
-		return false
-	}
-	rl.buckets[key] = append(ts, now)
-	rl.global = append(rl.global, now)
-	return true
-}
-
-func clientIP(r *http.Request) string {
-	if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
-		if addr, err := netip.ParseAddr(ip); err == nil {
-			return addr.Unmap().String()
-		}
-		return ip
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
-		if addr, err := netip.ParseAddr(host); err == nil {
-			return addr.Unmap().String()
-		}
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func allSameString(xs []string) bool {
-	if len(xs) == 0 {
-		return false
-	}
-	for _, x := range xs[1:] {
-		if x != xs[0] {
-			return false
-		}
-	}
-	return true
-}
-
 type verifyAPClient struct {
 	base          *apClient
 	ctx           context.Context
@@ -1834,9 +1391,6 @@ func (c *verifyAPClient) Do(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("missing request url")
 	}
 	rawURL := req.URL.String()
-	if _, err := validateRemoteURL(rawURL); err != nil {
-		return nil, fmt.Errorf("invalid url %q: %w", rawURL, err)
-	}
 	origin := urlOrigin(rawURL)
 	if origin == "" {
 		return nil, fmt.Errorf("invalid origin for %q", rawURL)
@@ -1856,9 +1410,6 @@ func (c *verifyAPClient) CtxLoadIRI(_ context.Context, iri vocab.IRI) (vocab.Ite
 		return nil, fmt.Errorf("missing inbound client")
 	}
 	rawURL := iri.String()
-	if _, err := validateRemoteURL(rawURL); err != nil {
-		return nil, fmt.Errorf("invalid url %q: %w", rawURL, err)
-	}
 	c.mu.Lock()
 	expectedOrigin := c.lastOrigin
 	c.mu.Unlock()
@@ -1869,158 +1420,6 @@ func (c *verifyAPClient) CtxLoadIRI(_ context.Context, iri vocab.IRI) (vocab.Ite
 		return nil, fmt.Errorf("cross-origin key owner %q does not match key origin %q", rawURL, expectedOrigin)
 	}
 	return c.base.CtxLoadIRI(c.ctx, iri)
-}
-
-type cachedKeyEntry struct {
-	keyID     string
-	actor     vocab.Actor
-	expiresAt time.Time
-}
-
-type remoteKeyCache struct {
-	mu      sync.Mutex
-	maxSize int
-	ttl     time.Duration
-	ll      *list.List
-	entries map[string]*list.Element
-}
-
-func newRemoteKeyCache(maxSize int, ttl time.Duration) *remoteKeyCache {
-	return &remoteKeyCache{
-		maxSize: maxSize,
-		ttl:     ttl,
-		ll:      list.New(),
-		entries: make(map[string]*list.Element),
-	}
-}
-
-func (c *remoteKeyCache) get(keyID string) (vocab.Actor, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	elem, ok := c.entries[keyID]
-	if !ok {
-		return vocab.Actor{}, false
-	}
-	entry := elem.Value.(*cachedKeyEntry)
-	if time.Now().After(entry.expiresAt) {
-		c.ll.Remove(elem)
-		delete(c.entries, keyID)
-		return vocab.Actor{}, false
-	}
-	c.ll.MoveToFront(elem)
-	return entry.actor, true
-}
-
-func (c *remoteKeyCache) put(keyID string, actor vocab.Actor) {
-	if keyID == "" || c.maxSize <= 0 || c.ttl <= 0 || actor.PublicKey.PublicKeyPem == "" {
-		return
-	}
-	minimal := vocab.Actor{
-		ID:        actor.ID,
-		Type:      actor.Type,
-		PublicKey: actor.PublicKey,
-	}
-	if inbox := itemToString(actor.Inbox); inbox != "" {
-		minimal.Inbox = vocab.IRI(inbox)
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := time.Now()
-	if elem, ok := c.entries[keyID]; ok {
-		entry := elem.Value.(*cachedKeyEntry)
-		if !now.After(entry.expiresAt) &&
-			entry.actor.ID == minimal.ID &&
-			entry.actor.PublicKey.PublicKeyPem == minimal.PublicKey.PublicKeyPem {
-			c.ll.MoveToFront(elem)
-			return
-		}
-		entry.actor = minimal
-		entry.expiresAt = now.Add(c.ttl)
-		c.ll.MoveToFront(elem)
-		return
-	}
-	elem := c.ll.PushFront(&cachedKeyEntry{
-		keyID:     keyID,
-		actor:     minimal,
-		expiresAt: now.Add(c.ttl),
-	})
-	c.entries[keyID] = elem
-	for c.ll.Len() > c.maxSize {
-		back := c.ll.Back()
-		if back == nil {
-			break
-		}
-		evicted := back.Value.(*cachedKeyEntry)
-		c.ll.Remove(back)
-		delete(c.entries, evicted.keyID)
-	}
-}
-
-func (c *remoteKeyCache) clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.ll.Init()
-	clear(c.entries)
-}
-
-var errKeyCacheMiss = errors.New("key not in cache")
-
-type cachedKeyStore struct {
-	cache  *remoteKeyCache
-	byBase map[string]string
-}
-
-func stripFragment(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	if u.Fragment != "" {
-		u.Fragment = ""
-		return u.String()
-	}
-	return rawURL
-}
-
-func newCachedKeyStore(cache *remoteKeyCache, keyIDs []string) *cachedKeyStore {
-	if cache == nil || len(keyIDs) == 0 {
-		return nil
-	}
-	byBase := make(map[string]string, len(keyIDs))
-	ambiguous := make(map[string]bool)
-	for _, keyID := range keyIDs {
-		base := stripFragment(keyID)
-		if base == "" {
-			continue
-		}
-		if prev, exists := byBase[base]; exists && prev != keyID {
-			ambiguous[base] = true
-			continue
-		}
-		byBase[base] = keyID
-	}
-	for base := range ambiguous {
-		delete(byBase, base)
-	}
-	if len(byBase) == 0 {
-		return nil
-	}
-	return &cachedKeyStore{cache: cache, byBase: byBase}
-}
-
-func (s *cachedKeyStore) Load(iri vocab.IRI, _ ...filters.Check) (vocab.Item, error) {
-	keyID, ok := s.byBase[iri.String()]
-	if !ok {
-		return nil, errKeyCacheMiss
-	}
-	actor, ok := s.cache.get(keyID)
-	if !ok {
-		return nil, errKeyCacheMiss
-	}
-	return &actor, nil
 }
 
 // matchPostID extracts a tweet ID from an exact https://sive.rs/d/posts/{id} URL.

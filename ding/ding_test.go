@@ -22,7 +22,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -702,7 +701,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	acceptCh := make(chan []byte, 4)
 
 	remoteSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/users/alice/inbox" {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/users/alice/inbox") {
 			b, _ := io.ReadAll(r.Body)
 			acceptCh <- b
 			w.WriteHeader(http.StatusAccepted)
@@ -728,15 +727,11 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	})
 	origInbound := inboundClient
 	origOutbound := outboundHTTP
-	origLimiter := followLimiter
 	inboundClient = &apClient{hc: testHC}
 	outboundHTTP = testHC
-	followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
 	t.Cleanup(func() {
 		inboundClient = origInbound
 		outboundHTTP = origOutbound
-		followLimiter = origLimiter
-		remoteKeys.clear()
 		_, _ = xx.DB.Exec("delete from followers where actor = $1", actorURL)
 		_, _ = xx.DB.Exec("delete from mentions where userid = $1", actorURL)
 	})
@@ -759,7 +754,6 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	mux := router()
 
 	t.Run("Follow rejects wrong target object", func(t *testing.T) {
-		remoteKeys.clear()
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/bad","actor":"` + actorURL + `","object":"https://someone-else.example/u"}`)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, signReq(body))
@@ -769,7 +763,6 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	})
 
 	t.Run("Follow rejects cross-origin remoteInbox", func(t *testing.T) {
-		remoteKeys.clear()
 		servedInbox.Store("https://victim.other.example/inbox")
 		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/xorigin","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
@@ -781,8 +774,6 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	})
 
 	t.Run("Follow rejects non-https remoteInbox", func(t *testing.T) {
-		followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
-		remoteKeys.clear()
 		servedInbox.Store("http://remote.example.com/users/alice/inbox")
 		defer servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/http","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
@@ -793,9 +784,7 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("valid Follow saves follower, sends Accept async, and enforces rate limit", func(t *testing.T) {
-		followLimiter = newFollowRateLimiter(time.Minute, 2, 10)
-		remoteKeys.clear()
+	t.Run("valid Follow saves follower and sends Accept", func(t *testing.T) {
 		servedInbox.Store("https://remote.example.com/users/alice/inbox")
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","id":"` + actorURL + `/follow/1","actor":"` + actorURL + `","object":"https://sive.rs/d"}`)
 
@@ -810,26 +799,27 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 				t.Fatalf("unexpected Accept payload: %s", got)
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for async Accept delivery")
+			t.Fatal("timed out waiting for Accept delivery")
 		}
 
-		// Second follow within limit succeeds
+		// Re-follow updates the stored inbox and sends another Accept
+		servedInbox.Store("https://remote.example.com/users/alice/inbox2")
 		rec2 := httptest.NewRecorder()
 		mux.ServeHTTP(rec2, signReq(body))
 		if rec2.Code != http.StatusAccepted {
-			t.Fatalf("second follow status = %d, want 202", rec2.Code)
+			t.Fatalf("re-follow status = %d, want 202", rec2.Code)
 		}
 		select {
 		case <-acceptCh:
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for second async Accept delivery")
+			t.Fatal("timed out waiting for re-follow Accept delivery")
 		}
-
-		// Third follow exceeds per-origin limit (2/min)
-		rec3 := httptest.NewRecorder()
-		mux.ServeHTTP(rec3, signReq(body))
-		if rec3.Code != http.StatusTooManyRequests {
-			t.Fatalf("third follow status = %d, want 429; body=%q", rec3.Code, rec3.Body.String())
+		var inbox string
+		if err := xx.DB.QueryRow("select inbox from followers where actor = $1", actorURL).Scan(&inbox); err != nil {
+			t.Fatal(err)
+		}
+		if inbox != "https://remote.example.com/users/alice/inbox2" {
+			t.Fatalf("stored inbox = %q, want updated inbox2", inbox)
 		}
 	})
 
@@ -896,10 +886,6 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 	})
 
 	t.Run("Create requires note id, strips markup, caps length, and is idempotent", func(t *testing.T) {
-		origCreate := createLimiter
-		createLimiter = newRateLimiter(time.Minute, 10, 10)
-		t.Cleanup(func() { createLimiter = origCreate })
-
 		mention := func(id, content string) []byte {
 			return []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","id":"` + actorURL + `/c/` + id + `","actor":"` + actorURL + `","object":{"type":"Note","id":"` + id + `","attributedTo":"` + actorURL + `","to":["https://sive.rs/d"],"content":"` + content + `"}}`)
 		}
@@ -962,19 +948,10 @@ func TestActivityPubInboxFollowUndoCreate(t *testing.T) {
 		if size > maxMentionBytes {
 			t.Fatalf("stored message length = %d, want <= %d", size, maxMentionBytes)
 		}
-
-		// mentions are rate limited per origin
-		createLimiter = newRateLimiter(time.Minute, 1, 1)
-		if code := post(mention(actorURL+"/n/rl1", "one")); code != http.StatusOK {
-			t.Fatalf("first limited mention status = %d, want 200", code)
-		}
-		if code := post(mention(actorURL+"/n/rl2", "two")); code != http.StatusTooManyRequests {
-			t.Fatalf("second limited mention status = %d, want 429", code)
-		}
 	})
 }
 
-func TestDeliverToInboxesDedupAndConcurrency(t *testing.T) {
+func TestPost2FediFansOutDistinctInboxes(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -992,16 +969,25 @@ func TestDeliverToInboxesDedupAndConcurrency(t *testing.T) {
 	})
 	t.Cleanup(func() { outboundHTTP = origOutbound })
 
+	// Two different actors on the same instance share one inbox URL; the
+	// query's distinct must deliver to it exactly once.
 	inboxes := []string{
 		"https://a.example.com/inbox",
-		"https://a.example.com/inbox", // duplicate
+		"https://a.example.com/inbox",
 		"https://b.example.com/inbox",
 		"https://c.example.com/inbox",
 		"https://d.example.com/inbox",
-		"https://a.example.com/inbox", // duplicate
 	}
+	for i, inbox := range inboxes {
+		if _, err := xx.DB.Exec("insert into followers (actor, inbox) values ($1, $2)",
+			fmt.Sprintf("https://fanout%d.example/u", i), inbox); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _, _ = xx.DB.Exec(`delete from followers where actor like 'https://fanout%.example/u'`) })
+
 	start := time.Now()
-	deliverToInboxes(context.Background(), inboxes, []byte(`{"type":"Create"}`))
+	post2Fedi(context.Background(), Tweet{ID: 1, Time: time.Now(), Message: "hello"})
 	elapsed := time.Since(start)
 
 	if hits.Load() != 4 {
@@ -1144,12 +1130,12 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 			t.Fatalf("apClient.Do ReadAll err = %v, want errResponseBodyTooLarge", readErr)
 		}
 
-		// CtxLoadIRI and fetchActor must also reject oversized responses.
+		// CtxLoadIRI and fetchActorContext must also reject oversized responses.
 		if _, err := inboundClient.CtxLoadIRI(context.Background(), "https://huge.example.com/actor"); err == nil {
 			t.Fatal("CtxLoadIRI succeeded on oversized response, want error")
 		}
-		if _, _, err := fetchActor("https://huge.example.com/actor"); err == nil {
-			t.Fatal("fetchActor succeeded on oversized response, want error")
+		if _, err := fetchActorContext(context.Background(), "https://huge.example.com/actor"); err == nil {
+			t.Fatal("fetchActorContext succeeded on oversized response, want error")
 		}
 
 		// End-to-end inbox verification triggering go-ap/auth key fetch must fail cleanly with 401.
@@ -1176,8 +1162,8 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("outbox paginates tweets with max_id", func(t *testing.T) {
-		for id := 100; id < 100+outboxPageSize+3; id++ {
+	t.Run("outbox serves all tweets in one page and ignores max_id", func(t *testing.T) {
+		for id := 100; id < 110; id++ {
 			if _, err := xx.DB.Exec(
 				"insert into tweets (id, time, message) values ($1, now(), $2)",
 				id, fmt.Sprintf("paged tweet %d", id),
@@ -1189,61 +1175,46 @@ func TestActivityPubBodyLimitsAndOutboxPagination(t *testing.T) {
 			_, _ = xx.DB.Exec("delete from tweets where id >= 100")
 		})
 
-		req := httptest.NewRequest("GET", "/d/outbox?page=true", nil)
-		req.Header.Set("Accept", "application/activity+json")
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("page 1 status = %d, want 200", rec.Code)
-		}
-		var page1 struct {
+		fetchPage := func(path string) (int, struct {
 			ID           string            `json:"id"`
 			Next         string            `json:"next"`
 			OrderedItems []json.RawMessage `json:"orderedItems"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &page1); err != nil {
-			t.Fatal(err)
-		}
-		if len(page1.OrderedItems) != outboxPageSize {
-			t.Fatalf("page 1 items = %d, want %d", len(page1.OrderedItems), outboxPageSize)
-		}
-		wantNext := fmt.Sprintf("%s?page=true&max_id=%d", ActorOutbox, 103)
-		if page1.Next != wantNext {
-			t.Fatalf("page 1 next = %q, want %q", page1.Next, wantNext)
-		}
-
-		// Second page should return remaining 5 tweets (102, 101, 100, 2, 1) and no next link.
-		req2 := httptest.NewRequest("GET", "/d/outbox?page=true&max_id=103", nil)
-		req2.Header.Set("Accept", "application/activity+json")
-		rec2 := httptest.NewRecorder()
-		mux.ServeHTTP(rec2, req2)
-		if rec2.Code != http.StatusOK {
-			t.Fatalf("page 2 status = %d, want 200", rec2.Code)
-		}
-		var page2 struct {
-			ID           string            `json:"id"`
-			Next         string            `json:"next"`
-			OrderedItems []json.RawMessage `json:"orderedItems"`
-		}
-		if err := json.Unmarshal(rec2.Body.Bytes(), &page2); err != nil {
-			t.Fatal(err)
-		}
-		if len(page2.OrderedItems) != 5 {
-			t.Fatalf("page 2 items = %d, want 5", len(page2.OrderedItems))
-		}
-		if page2.Next != "" {
-			t.Fatalf("page 2 next = %q, want empty", page2.Next)
-		}
-
-		// Invalid max_id returns 400.
-		for _, bad := range []string{"abc", "0", "-5"} {
-			badReq := httptest.NewRequest("GET", "/d/outbox?page=true&max_id="+bad, nil)
-			badReq.Header.Set("Accept", "application/activity+json")
-			badRec := httptest.NewRecorder()
-			mux.ServeHTTP(badRec, badReq)
-			if badRec.Code != http.StatusBadRequest {
-				t.Fatalf("max_id=%q status = %d, want 400", bad, badRec.Code)
+		}) {
+			req := httptest.NewRequest("GET", path, nil)
+			req.Header.Set("Accept", "application/activity+json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			var p struct {
+				ID           string            `json:"id"`
+				Next         string            `json:"next"`
+				OrderedItems []json.RawMessage `json:"orderedItems"`
 			}
+			if rec.Code == http.StatusOK {
+				if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return rec.Code, p
+		}
+
+		code, page := fetchPage("/d/outbox?page=true")
+		if code != http.StatusOK {
+			t.Fatalf("page status = %d, want 200", code)
+		}
+		if len(page.OrderedItems) != 12 { // 2 seeded + 10 inserted
+			t.Fatalf("page items = %d, want 12", len(page.OrderedItems))
+		}
+		if page.Next != "" {
+			t.Fatalf("page next = %q, want empty", page.Next)
+		}
+
+		// max_id is ignored: the full outbox still comes back.
+		code2, page2 := fetchPage("/d/outbox?page=true&max_id=100")
+		if code2 != http.StatusOK {
+			t.Fatalf("max_id page status = %d, want 200", code2)
+		}
+		if len(page2.OrderedItems) != 12 {
+			t.Fatalf("max_id page items = %d, want 12", len(page2.OrderedItems))
 		}
 	})
 }
@@ -1289,115 +1260,6 @@ func TestActivityPubInboxHardening(t *testing.T) {
 
 	mux := router()
 
-	t.Run("enforces per-IP and global rate limit before outbound key fetch", func(t *testing.T) {
-		var remoteHits atomic.Int32
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			remoteHits.Add(1)
-			w.WriteHeader(http.StatusNotFound)
-		}))
-		defer srv.Close()
-
-		origInbound := inboundClient
-		origLimiter := inboxLimiter
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
-			"ratelimit.example.com": srv,
-		})}
-		inboxLimiter = newRateLimiter(time.Minute, 2, 3)
-		t.Cleanup(func() {
-			inboundClient = origInbound
-			inboxLimiter = origLimiter
-		})
-
-		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://ratelimit.example.com/u","object":{"type":"Note","content":"hi"}}`)
-		sendFrom := func(ip string) int {
-			req := signDraft("https://ratelimit.example.com/u#main-key", body)
-			req.Header.Set("X-Real-IP", ip)
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, req)
-			return rec.Code
-		}
-
-		if code := sendFrom("203.0.113.10"); code != http.StatusUnauthorized {
-			t.Fatalf("req 1 status = %d, want 401", code)
-		}
-		if code := sendFrom("203.0.113.10"); code != http.StatusUnauthorized {
-			t.Fatalf("req 2 status = %d, want 401", code)
-		}
-		// 3rd request from same IP exceeds per-IP limit (2).
-		if code := sendFrom("203.0.113.10"); code != http.StatusTooManyRequests {
-			t.Fatalf("req 3 (same IP) status = %d, want 429", code)
-		}
-		// Different IP still allowed up to global limit (3).
-		if code := sendFrom("203.0.113.11"); code != http.StatusUnauthorized {
-			t.Fatalf("req 4 (new IP) status = %d, want 401", code)
-		}
-		// Another new IP exceeds global limit (3).
-		if code := sendFrom("203.0.113.12"); code != http.StatusTooManyRequests {
-			t.Fatalf("req 5 (global cap) status = %d, want 429", code)
-		}
-		if got := remoteHits.Load(); got != 3 {
-			t.Fatalf("remote key server hits = %d, want 3 (rate-limited requests must not fetch)", got)
-		}
-	})
-
-	t.Run("enforces inbox concurrency semaphore before outbound key fetch", func(t *testing.T) {
-		var remoteHits atomic.Int32
-		started := make(chan struct{})
-		release := make(chan struct{})
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			remoteHits.Add(1)
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			<-release
-			w.WriteHeader(http.StatusNotFound)
-		}))
-		defer srv.Close()
-
-		origInbound := inboundClient
-		origLimiter := inboxLimiter
-		origSem := inboxSem
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
-			"busy.example.com": srv,
-		})}
-		inboxLimiter = newRateLimiter(time.Minute, 10, 20)
-		inboxSem = make(chan struct{}, 1)
-		t.Cleanup(func() {
-			inboundClient = origInbound
-			inboxLimiter = origLimiter
-			inboxSem = origSem
-		})
-
-		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://busy.example.com/u","object":{"type":"Note","content":"hi"}}`)
-		done := make(chan int, 1)
-		go func() {
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, signDraft("https://busy.example.com/u#main-key", body))
-			done <- rec.Code
-		}()
-
-		select {
-		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for first request to enter remote fetch")
-		}
-
-		rec2 := httptest.NewRecorder()
-		mux.ServeHTTP(rec2, signDraft("https://busy.example.com/u#main-key", body))
-		if rec2.Code != http.StatusServiceUnavailable {
-			t.Fatalf("concurrent request status = %d, want 503", rec2.Code)
-		}
-		if got := remoteHits.Load(); got != 1 {
-			t.Fatalf("remote hits while busy = %d, want 1", got)
-		}
-
-		close(release)
-		if code := <-done; code != http.StatusUnauthorized {
-			t.Fatalf("first request status = %d, want 401", code)
-		}
-	})
-
 	t.Run("propagates request context cancellation to outbound key fetch", func(t *testing.T) {
 		started := make(chan struct{})
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1407,15 +1269,10 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		defer srv.Close()
 
 		origInbound := inboundClient
-		origLimiter := inboxLimiter
 		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
 			"slow.example.com": srv,
 		})}
-		inboxLimiter = newRateLimiter(time.Minute, 10, 20)
-		t.Cleanup(func() {
-			inboundClient = origInbound
-			inboxLimiter = origLimiter
-		})
+		t.Cleanup(func() { inboundClient = origInbound })
 
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://slow.example.com/u","object":{"type":"Note","content":"hi"}}`)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1504,20 +1361,12 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		defer sameSrv.Close()
 
 		origInbound := inboundClient
-		origLimiter := inboxLimiter
-		origCache := remoteKeys
 		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
 			"victim-owner.example.com":   victimSrv,
 			"attacker-owner.example.com": attackerSrv,
 			"same-owner.example.com":     sameSrv,
 		})}
-		inboxLimiter = newRateLimiter(time.Minute, 20, 40)
-		remoteKeys = newRemoteKeyCache(remoteKeyCacheSize, remoteKeyCacheTTL)
-		t.Cleanup(func() {
-			inboundClient = origInbound
-			inboxLimiter = origLimiter
-			remoteKeys = origCache
-		})
+		t.Cleanup(func() { inboundClient = origInbound })
 
 		xBody := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + victimActorURL + `","object":{"type":"Note","content":"hi"}}`)
 		rec := httptest.NewRecorder()
@@ -1546,16 +1395,11 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		defer srv.Close()
 
 		origInbound := inboundClient
-		origLimiter := inboxLimiter
 		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
 			"multi-a.example.com": srv,
 			"multi-b.example.com": srv,
 		})}
-		inboxLimiter = newRateLimiter(time.Minute, 20, 40)
-		t.Cleanup(func() {
-			inboundClient = origInbound
-			inboxLimiter = origLimiter
-		})
+		t.Cleanup(func() { inboundClient = origInbound })
 
 		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"https://multi-a.example.com/u","object":{"type":"Note","content":"hi"}}`)
 		sum := sha256.Sum256(body)
@@ -1602,199 +1446,6 @@ func TestActivityPubInboxHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("caches verified remote public keys in bounded TTL LRU and never caches unverified keys", func(t *testing.T) {
-		var remoteHits atomic.Int32
-		actorURL := "https://cached.example.com/users/carol"
-		keyID := actorURL + "#main-key"
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			remoteHits.Add(1)
-			w.Header().Set("Content-Type", "application/activity+json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"@context": []string{"https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"},
-				"type":     "Person",
-				"id":       actorURL,
-				"inbox":    actorURL + "/inbox",
-				"publicKey": map[string]any{
-					"id":           keyID,
-					"owner":        actorURL,
-					"publicKeyPem": pubPEM,
-				},
-			})
-		}))
-		defer srv.Close()
-
-		origInbound := inboundClient
-		origLimiter := inboxLimiter
-		origCache := remoteKeys
-		inboundClient = &apClient{hc: newTestHTTPSClient(map[string]*httptest.Server{
-			"cached.example.com": srv,
-		})}
-		inboxLimiter = newRateLimiter(time.Minute, 20, 40)
-		remoteKeys = newRemoteKeyCache(2, time.Minute)
-		t.Cleanup(func() {
-			inboundClient = origInbound
-			inboxLimiter = origLimiter
-			remoteKeys = origCache
-		})
-
-		body := []byte(`{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","actor":"` + actorURL + `","object":{"type":"Note","content":"hi"}}`)
-
-		// Invalid signature must fail and NOT populate cache.
-		badReq := signDraft(keyID, body)
-		badReq.Header.Set("Signature", strings.Replace(badReq.Header.Get("Signature"), `signature="`, `signature="AAAA`, 1))
-		recBad := httptest.NewRecorder()
-		mux.ServeHTTP(recBad, badReq)
-		if recBad.Code != http.StatusUnauthorized {
-			t.Fatalf("bad signature status = %d, want 401", recBad.Code)
-		}
-		if _, ok := remoteKeys.get(keyID); ok {
-			t.Fatal("failed verification unexpectedly cached key")
-		}
-		if got := remoteHits.Load(); got != 1 {
-			t.Fatalf("hits after failed request = %d, want 1", got)
-		}
-
-		// Valid request fetches once and populates cache.
-		rec1 := httptest.NewRecorder()
-		mux.ServeHTTP(rec1, signDraft(keyID, body))
-		if rec1.Code != http.StatusOK {
-			t.Fatalf("first valid request status = %d, want 200; body=%q", rec1.Code, rec1.Body.String())
-		}
-		if got := remoteHits.Load(); got != 2 {
-			t.Fatalf("hits after first valid request = %d, want 2", got)
-		}
-
-		// Second valid request hits cache -> 0 additional remote fetches.
-		rec2 := httptest.NewRecorder()
-		mux.ServeHTTP(rec2, signDraft(keyID, body))
-		if rec2.Code != http.StatusOK {
-			t.Fatalf("second valid request status = %d, want 200; body=%q", rec2.Code, rec2.Body.String())
-		}
-		if got := remoteHits.Load(); got != 2 {
-			t.Fatalf("hits after cached request = %d, want 2 (0 new fetches)", got)
-		}
-
-		// Verify LRU eviction at maxSize=2 and TTL expiration.
-		lru := newRemoteKeyCache(2, 50*time.Millisecond)
-		mkActor := func(id string) vocab.Actor {
-			return vocab.Actor{
-				ID:        vocab.IRI(id),
-				Type:      vocab.PersonType,
-				PublicKey: vocab.PublicKey{ID: vocab.IRI(id + "#k"), PublicKeyPem: pubPEM},
-			}
-		}
-		lru.put("https://a.example/u#k", mkActor("https://a.example/u"))
-		lru.put("https://b.example/u#k", mkActor("https://b.example/u"))
-		// Touch a so b becomes least-recently-used.
-		if _, ok := lru.get("https://a.example/u#k"); !ok {
-			t.Fatal("expected a in cache")
-		}
-		lru.put("https://c.example/u#k", mkActor("https://c.example/u"))
-		if _, ok := lru.get("https://b.example/u#k"); ok {
-			t.Fatal("expected b to be evicted by LRU")
-		}
-		if _, ok := lru.get("https://a.example/u#k"); !ok {
-			t.Fatal("expected a to remain in cache")
-		}
-		if _, ok := lru.get("https://c.example/u#k"); !ok {
-			t.Fatal("expected c to remain in cache")
-		}
-		time.Sleep(60 * time.Millisecond)
-		if _, ok := lru.get("https://c.example/u#k"); ok {
-			t.Fatal("expected c to expire after TTL")
-		}
-	})
-}
-
-func TestFollowGroupKey(t *testing.T) {
-	cases := map[string]string{
-		"https://evil.example/u":       "evil.example",
-		"https://a.evil.example/u":     "evil.example",
-		"https://b.c.evil.example/u":   "evil.example",
-		"https://A.EVIL.EXAMPLE:443/u": "evil.example",
-		"https://mastodon.social/u/x":  "mastodon.social",
-		"https://203.0.113.9/u":        "203.0.113.0/24",
-		"https://203.0.113.200/u":      "203.0.113.0/24",
-		"https://[2001:db8:1:2::9]/u":  "2001:db8:1:2::/64",
-		"https://[2001:db8:1:2::a]/u":  "2001:db8:1:2::/64",
-	}
-	for raw, want := range cases {
-		if got := followGroupKey(raw); got != want {
-			t.Errorf("followGroupKey(%q) = %q, want %q", raw, got, want)
-		}
-	}
-
-	exact, pattern := followerGroupMatch("evil.example")
-	if exact != "evil.example" || pattern != "%.evil.example" {
-		t.Errorf("host group match = %q, %q", exact, pattern)
-	}
-	exact, pattern = followerGroupMatch("203.0.113.0/24")
-	if exact != "203.0.113" || pattern != "203.0.113.%" {
-		t.Errorf("ipv4 group match = %q, %q", exact, pattern)
-	}
-}
-
-func TestStoredProfileBounded(t *testing.T) {
-	small := []byte(`{"id":"https://remote.example/u"}`)
-	if got := storedProfile(nil, small); !bytes.Equal(got, small) {
-		t.Fatalf("small raw profile not preserved: %q", got)
-	}
-	if got := storedProfile(nil, make([]byte, maxProfileBytes+1)); got != nil {
-		t.Fatalf("oversized raw profile stored %d bytes, want nil", len(got))
-	}
-
-	hugeName := vocab.Content(strings.Repeat("x", maxProfileBytes*2))
-	actor := &vocab.Actor{
-		ID:   vocab.IRI("https://remote.example/u"),
-		Type: vocab.PersonType,
-		Name: vocab.NaturalLanguageValues{vocab.NilLangRef: hugeName},
-	}
-	if got := storedProfile(actor, nil); len(got) > maxProfileBytes {
-		t.Fatalf("stored profile = %d bytes, want <= %d", len(got), maxProfileBytes)
-	}
-}
-
-func TestInboxHealthTracker(t *testing.T) {
-	h := newInboxHealthTracker(2, 2, time.Minute)
-	inbox := "https://slow.example/inbox"
-
-	if !h.allow(inbox) {
-		t.Fatal("unknown inbox should be allowed")
-	}
-	h.fail(inbox)
-	if !h.allow(inbox) {
-		t.Fatal("inbox below failure limit should be allowed")
-	}
-	h.fail(inbox)
-	if h.allow(inbox) {
-		t.Fatal("inbox at failure limit should be skipped")
-	}
-	h.succeed(inbox)
-	if !h.allow(inbox) {
-		t.Fatal("success should clear failures")
-	}
-
-	// The tracker stays bounded when hostile inboxes keep failing.
-	h = newInboxHealthTracker(2, 1, time.Minute)
-	for i := range 10 {
-		h.fail("https://slow" + strconv.Itoa(i) + ".example/inbox")
-	}
-	if len(h.entries) > 2 {
-		t.Fatalf("tracker grew to %d entries, want <= 2", len(h.entries))
-	}
-}
-
-func TestDeliverToInboxesHonorsCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	start := time.Now()
-	deliverToInboxes(ctx, []string{
-		"https://a.example.com/inbox",
-		"https://b.example.com/inbox",
-	}, []byte(`{"type":"Create"}`))
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("delivery with cancelled context took %v", elapsed)
-	}
 }
 
 const PGSETUP = `
