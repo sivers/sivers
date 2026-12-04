@@ -9,6 +9,7 @@ begin
 	delete from temps
 	where temps.temp = $1
 	and temps.person_id = $2
+	and temps.expires > now()
 	returning temps.person_id into temp_use.person_id;
 	if temp_use.person_id is not null then
 		select login.cookie into temp_use.cookie

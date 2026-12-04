@@ -87,7 +87,7 @@ func OKCookie(r *http.Request) string {
 	return val
 }
 
-// http.ListenAndServe(":2222", xx.AuthExcept(mux, "/login", "/logout"))
+// http.ListenAndServe("127.0.0.1:2222", xx.AuthExcept(mux, "/login", "/logout"))
 func AuthExcept(next http.Handler, except ...string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// "except" paths pass without cookie

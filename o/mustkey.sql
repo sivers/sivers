@@ -1,42 +1,49 @@
 -- for Mustache key to get value from JSON stack
--- used by o.mustkey (below) and o.must_sections
 create function o.mustkeyj(data jsonb, key text) returns jsonb as $$
 declare
 	stack_size int = coalesce(jsonb_array_length(data), 0);
-	i int; -- frame index
-	this1 jsonb;
+	i int;
+	frame jsonb;
+	path text[];
+	val jsonb;
 begin
-	i = stack_size - 1;
-	-- key="." returns the scalar top-of-stack (objects/arrays => "").
-	if key = '.' then
-		if stack_size = 0 then
-			return null;
-		end if;
-		return data -> i;
+	if stack_size = 0 then
+		return null;
 	end if;
-	-- or look for dotted paths from end of array
-	while i >= 0 loop
-		this1 = data -> i;
-		-- #> text[] extracts JSON at the specified (array!) path
-		if jsonb_typeof(this1) = 'object' and this1 #> string_to_array(key, '.') is not null then
-			return this1 #> string_to_array(key, '.');
-		end if;
-		i = i - 1;
-	end loop;
+	-- key="." returns top-of-stack
+	if key = '.' then
+		return data -> (stack_size - 1);
+	end if;
+	if strpos(key, '.') = 0 then
+		for i in reverse stack_size - 1 .. 0 loop
+			val = (data -> i) -> key;
+			if val is not null then
+				return val;
+			end if;
+		end loop;
+	else
+		path = string_to_array(key, '.');
+		for i in reverse stack_size - 1 .. 0 loop
+			frame = data -> i;
+			if jsonb_typeof(frame) = 'object' then
+				val = frame #> path;
+				if val is not null then
+					return val;
+				end if;
+			end if;
+		end loop;
+	end if;
 	return null;
 end;
-$$ language plpgsql immutable;
+$$ language plpgsql immutable parallel safe;
 
 create function o.mustkey(data jsonb, key text) returns text as $$
 declare
-	j jsonb;
+	j jsonb = o.mustkeyj($1, $2);
 begin
-	j = o.mustkeyj($1, $2);
 	if j is not null and jsonb_typeof(j) in ('string', 'number', 'boolean') then
 		return j #>> '{}'; -- unquote strings and convert numbers/booleans to text
-	else
-		return '';
 	end if;
+	return '';
 end;
-$$ language plpgsql immutable;
-
+$$ language plpgsql immutable parallel safe;

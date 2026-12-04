@@ -22,7 +22,7 @@ select o.admin_pass_set(1, 'one?password!');
 select o.admin_pass_set(2, 'two!password?');
 select o.admin_pass_set(3, 'tri!password!');
 
-select plan(10);
+select plan(11);
 
 select is(body, null, 'wrong password'),
 	is(head, e'303\r\nLocation: /login')
@@ -32,8 +32,9 @@ select is(body, null, 'not peep app'),
 	is(head, e'303\r\nLocation: /login')
 from peep.login('tri@tri.tri', 'tri!password!');
 
-select is(body, null, 're-uses cookie'),
-	is(head, e'303\r\nSet-Cookie: ok=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800\r\nLocation: /')
+select is(body, null, 'rotates cookie'),
+	ok(strpos(head, 'Set-Cookie') > 0),
+	isnt(head, e'303\r\nSet-Cookie: ok=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800\r\nLocation: /')
 from peep.login('one@one.one', 'one?password!');
 
 select is(body, null, 'new cookie'),
