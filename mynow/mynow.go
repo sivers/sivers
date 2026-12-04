@@ -2,18 +2,318 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/chai2010/webp"
 	"sive.rs/sivers/internal/xx"
 )
+
+const (
+	webpDir        = "/var/www/html/nownownow.com/m/"
+	maxUploadBytes = 5 << 20
+	maxImageDim    = 4000
+	maxImagePixels = maxImageDim * maxImageDim
+	maxCDNQueue    = 16
+)
+
+var errImageTooLarge = errors.New("image dimensions too large")
+
+func validCode(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodePhoto(r io.ReadSeeker) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(r)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxImageDim || cfg.Height > maxImageDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return nil, errImageTooLarge
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(r)
+	if err != nil {
+		return nil, err
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 ||
+		b.Dx() > maxImageDim || b.Dy() > maxImageDim ||
+		int64(b.Dx())*int64(b.Dy()) > maxImagePixels {
+		return nil, errImageTooLarge
+	}
+	return img, nil
+}
+
+// writeFileAtomic writes via O_WRONLY|O_CREATE|O_EXCL (mode 0644) and renames
+// into place so it works under OpenBSD unveil("rwc") and pledge without fattr.
+func writeFileAtomic(dir, filename string, data []byte) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(dir, "."+filename+"."+hex.EncodeToString(rnd[:])+".tmp")
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		os.Remove(tmpPath)
+		return writeErr
+	}
+	if closeErr != nil {
+		os.Remove(tmpPath)
+		return closeErr
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, filename)); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+type cdnUploader struct {
+	uploadBase string
+	purgeBase  string
+	pass       string
+	apiKey     string
+	client     *http.Client
+
+	mu      sync.Mutex
+	pending map[string][]byte
+	order   []string
+	notify  chan struct{}
+	maxJobs int
+}
+
+func newCDNUploader(host, pass, apiKey string, maxJobs int) *cdnUploader {
+	var uploadBase string
+	if host != "" {
+		uploadBase = "https://" + host + "/now3/"
+	}
+	u := &cdnUploader{
+		uploadBase: uploadBase,
+		purgeBase:  "https://api.bunny.net/purge?url=https%3A%2F%2Fm.nownownow.com%2F",
+		pass:       pass,
+		apiKey:     apiKey,
+		client:     &http.Client{Timeout: 30 * time.Second},
+		pending:    make(map[string][]byte),
+		notify:     make(chan struct{}, 1),
+		maxJobs:    maxJobs,
+	}
+	go u.run()
+	return u
+}
+
+func (u *cdnUploader) enqueue(filename string, data []byte) {
+	if u.uploadBase == "" {
+		return
+	}
+	u.mu.Lock()
+	if _, exists := u.pending[filename]; exists {
+		u.pending[filename] = data
+	} else if len(u.order) >= u.maxJobs {
+		u.mu.Unlock()
+		log.Printf("CDN upload queue full; dropping %s", filename)
+		return
+	} else {
+		u.pending[filename] = data
+		u.order = append(u.order, filename)
+	}
+	u.mu.Unlock()
+
+	select {
+	case u.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (u *cdnUploader) run() {
+	for range u.notify {
+		for {
+			u.mu.Lock()
+			if len(u.order) == 0 {
+				u.mu.Unlock()
+				break
+			}
+			filename := u.order[0]
+			u.order[0] = ""
+			u.order = u.order[1:]
+			if len(u.order) == 0 {
+				u.order = nil
+			}
+			data := u.pending[filename]
+			delete(u.pending, filename)
+			u.mu.Unlock()
+
+			u.upload(filename, data)
+		}
+	}
+}
+
+func (u *cdnUploader) upload(filename string, data []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic in CDN upload: %v", r)
+		}
+	}()
+	if u.uploadBase == "" {
+		return
+	}
+
+	req, err := http.NewRequest(http.MethodPut, u.uploadBase+filename, bytes.NewReader(data))
+	if err != nil {
+		log.Printf("ERROR creating PUT: %v\n", err)
+		return
+	}
+	req.Header.Set("AccessKey", u.pass)
+	req.Header.Set("Content-Type", "image/webp")
+	resp, err := u.client.Do(req)
+	if err != nil {
+		log.Printf("ERROR sending PUT: %v\n", err)
+		return
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("CDN upload failed for %s: status %d", filename, resp.StatusCode)
+		return
+	}
+
+	req, err = http.NewRequest(http.MethodPost, u.purgeBase+filename, nil)
+	if err != nil {
+		log.Printf("ERROR creating POST: %v\n", err)
+		return
+	}
+	req.Header.Set("AccessKey", u.apiKey)
+	resp, err = u.client.Do(req)
+	if err != nil {
+		log.Printf("ERROR sending POST: %v\n", err)
+		return
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("CDN purge failed for %s: status %d", filename, resp.StatusCode)
+	}
+}
+
+func handlePhotoUpload(
+	dir string,
+	lookupPublicID func(ctx context.Context, cookie string) (sql.NullString, error),
+	markPhotoSet func(ctx context.Context, cookie string) error,
+	cdn *cdnUploader,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cookie := xx.OKCookie(r)
+		if cookie == "" {
+			http.Redirect(w, r, "/f", http.StatusSeeOther)
+			return
+		}
+
+		// authenticate and get code for naming webp file before touching r.Body
+		code, err := lookupPublicID(r.Context(), cookie)
+		if err != nil {
+			xx.Oops(w, err)
+			return
+		}
+		if !code.Valid {
+			http.Redirect(w, r, "/f", http.StatusSeeOther)
+			return
+		}
+		if !validCode(code.String) {
+			xx.Oops(w, fmt.Errorf("invalid public_id: %q", code.String))
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+		if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "photo too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Redirect(w, r, "/photo", http.StatusSeeOther)
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+
+		file, _, err := r.FormFile("photo")
+		if err != nil {
+			http.Redirect(w, r, "/photo", http.StatusSeeOther)
+			return
+		}
+		defer file.Close()
+
+		img, err := decodePhoto(file)
+		if err != nil {
+			if errors.Is(err, errImageTooLarge) {
+				http.Error(w, "image dimensions too large", http.StatusBadRequest)
+				return
+			}
+			http.Redirect(w, r, "/photo", http.StatusSeeOther)
+			return
+		}
+
+		// convert their uploaded image to webp format
+		var buf bytes.Buffer
+		if err := webp.Encode(&buf, img, &webp.Options{
+			Lossless: false,
+			Quality:  90,
+		}); err != nil {
+			xx.Oops(w, err)
+			return
+		}
+
+		filename := code.String + ".webp"
+		if err := writeFileAtomic(dir, filename, buf.Bytes()); err != nil {
+			xx.Oops(w, err)
+			return
+		}
+
+		// update DB to say the photo is now saved
+		if err := markPhotoSet(r.Context(), cookie); err != nil {
+			xx.Oops(w, err)
+			return
+		}
+
+		if cdn != nil {
+			cdn.enqueue(filename, buf.Bytes())
+		}
+
+		http.Redirect(w, r, "/photo", http.StatusSeeOther)
+	}
+}
 
 func main() {
 	if err := xx.InitDB(true); err != nil {
@@ -21,7 +321,6 @@ func main() {
 	}
 	defer xx.DB.Close()
 
-	const WEBPDIR = "/var/www/html/nownownow.com/m/"
 	var (
 		CDNHOST string
 		CDNPASS string
@@ -30,6 +329,7 @@ func main() {
 	_ = xx.DB.QueryRow("select o.config('cdn-nnn-host')").Scan(&CDNHOST)
 	_ = xx.DB.QueryRow("select o.config('cdn-nnn-pass')").Scan(&CDNPASS)
 	_ = xx.DB.QueryRow("select o.config('cdn-api-key')").Scan(&CDNAPIK)
+	cdn := newCDNUploader(CDNHOST, CDNPASS, CDNAPIK, maxCDNQueue)
 
 	mux := http.NewServeMux()
 
@@ -106,105 +406,24 @@ func main() {
 	})
 
 	// PHOTO UPLOAD
-	mux.HandleFunc("POST /photo", func(w http.ResponseWriter, r *http.Request) {
-		// get uploaded photo or redirect to /photo
-		file, _, err := r.FormFile("photo")
-		if err != nil {
-			http.Redirect(w, r, "/photo", 303)
-			return
-		}
-		defer file.Close()
-		img, _, err := image.Decode(file)
-		if err != nil {
-			http.Redirect(w, r, "/photo", 303)
-			return
-		}
-
-		// get code for naming webp file
-		var code string
-		err = xx.DB.QueryRow("select mynow.publicid($1)", xx.OKCookie(r)).Scan(&code)
-		if err != nil {
-			xx.Oops(w, err)
-			return
-		}
-		filename := code + ".webp"
-		filepath := WEBPDIR + filename
-
-		// convert their uploaded image to webp format
-		var buf bytes.Buffer
-		err = webp.Encode(&buf, img, &webp.Options{
-			Lossless: false,
-			Quality:  90,
-		})
-		if err != nil {
-			xx.Oops(w, err)
-			return
-		}
-
-		// new webp image is in buf.Bytes(). write to disk
-		err = os.WriteFile(filepath, buf.Bytes(), 0644)
-		if err != nil {
-			xx.Oops(w, err)
-			return
-		}
-
-		// update DB to say the photo is now saved
-		if _, err := xx.DB.Exec("select mynow.photoset($1)", xx.OKCookie(r)); err != nil {
-			xx.Oops(w, err)
-			return
-		}
-
-		// in a goroutine, upload to CDN and purge old
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("panic in CDN upload: %v", r)
-				}
-			}()
-
-			uploadURL := "https://" + CDNHOST + "/now3/" + filename
-			req, err := http.NewRequest("PUT", uploadURL, bytes.NewReader(buf.Bytes()))
-			if err != nil {
-				log.Printf("ERROR creating PUT: %v\n", err)
-				return
-			}
-			req.Header.Set("AccessKey", CDNPASS)
-			req.Header.Set("Content-Type", "image/webp")
-			client := &http.Client{Timeout: 30 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				log.Printf("ERROR sending PUT: %v\n", err)
-				return
-			}
-			resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				return
-			}
-
-			purgeURL := "https://api.bunny.net/purge?url=https%3A%2F%2Fm.nownownow.com%2F" + filename
-			req, err = http.NewRequest("POST", purgeURL, nil)
-			if err != nil {
-				log.Printf("ERROR creating POST: %v\n", err)
-				return
-			}
-			req.Header.Set("AccessKey", CDNAPIK)
-			resp, err = client.Do(req)
-			if err != nil {
-				log.Printf("ERROR sending POST: %v\n", err)
-				return
-			}
-			resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				log.Printf("CDN purge failed for %s", filename)
-			}
-		}()
-
-	})
+	mux.HandleFunc("POST /photo", handlePhotoUpload(
+		webpDir,
+		func(ctx context.Context, cookie string) (sql.NullString, error) {
+			var code sql.NullString
+			err := xx.DB.QueryRowContext(ctx, "select mynow.publicid($1)", cookie).Scan(&code)
+			return code, err
+		},
+		func(ctx context.Context, cookie string) error {
+			_, err := xx.DB.ExecContext(ctx, "select mynow.photoset($1)", cookie)
+			return err
+		},
+		cdn,
+	))
 
 	log.Println("MyNow @ :2206")
 	for _, u := range [][2]string{
 		{"/tmp/.s.PGSQL.5432", "rw"},
-		{WEBPDIR, "wc"},
+		{webpDir, "rwc"},
 		{"/etc/resolv.conf", "r"},
 		{"/etc/hosts", "r"},
 		{"/etc/ssl/cert.pem", "r"},

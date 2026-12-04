@@ -4,8 +4,13 @@ create function mynow.login(_temp char(16), _id int,
 declare
 	cookie text;
 begin
-	select temp_use.cookie into cookie
-	from o.temp_use($1, $2);
+	if exists (
+		select 1 from now_pages
+		where now_pages.person_id = $2
+	) then
+		select temp_use.cookie into cookie
+		from o.temp_use($1, $2);
+	end if;
 	if cookie is null then
 		-- could maybe show page of explanation instead?
 		head = e'303\r\nLocation: /f';
