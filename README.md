@@ -1,16 +1,13 @@
-## Hi there 👋
+# sivers
 
-<!--
-**sivers/sivers** is a ✨ _special_ ✨ repository because its `README.md` (this file) appears on your GitHub profile.
+I used to have all my code here, but times have changed.
 
-Here are some ideas to get you started:
+I made it public last year in case it was helpful for people to learn from my weird PostgreSQL ways.
 
-- 🔭 I’m currently working on ...
-- 🌱 I’m currently learning ...
-- 👯 I’m looking to collaborate on ...
-- 🤔 I’m looking for help with ...
-- 💬 Ask me about ...
-- 📫 How to reach me: ...
-- 😄 Pronouns: ...
-- ⚡ Fun fact: ...
--->
+But now that reason is moot, since LLMs can help you better than reading my code.
+
+I'm happier just keeping my code private again, offline, like most of my writing and thinking.
+
+--\
+Derek Sivers\
+<https://sive.rs/>
